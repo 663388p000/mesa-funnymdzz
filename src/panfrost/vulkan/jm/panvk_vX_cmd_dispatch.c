@@ -436,6 +436,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    struct panvk_batch *batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    if (!batch)
       return;
+   /* This batch contains only compute jobs. */
+   batch->vtc_is_compute = true;
 
    const struct panvk_shader_desc_info *cs_desc_info =
       &cmdbuf->state.compute.shader->desc_info;
