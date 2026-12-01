@@ -110,6 +110,7 @@ struct panvk_batch {
    struct util_dynarray indirect_fixups; /* struct panvk_jm_indirect_fixup */
    struct pan_jc vtc_jc;
    struct pan_jc frag_jc;
+   bool vtc_is_compute;
    struct {
       struct pan_ptr desc;
       uint32_t desc_stride;
