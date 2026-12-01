@@ -397,6 +397,7 @@ struct panvk_kbase_event_v2 {
 enum panvk_kbase_atom_kind {
    PANVK_KBASE_ATOM_VERTEX_TILER,
    PANVK_KBASE_ATOM_FRAGMENT,
+   PANVK_KBASE_ATOM_COMPUTE,
 };
 
 /* The two atom shapes a kbase JOB_SUBMIT(stride = 64) may be asked to parse.
@@ -662,9 +663,10 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
     * stays unset; see the correction note on the `jobslot` struct
     * field above for why that's a choice, not an ABI limitation). */
    uint32_t core_req = kind == PANVK_KBASE_ATOM_FRAGMENT
-                           ? PANVK_KBASE_JD_REQ_FS
-                           : (PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_T);
-
+   : kind == PANVK_KBASE_ATOM_COMPUTE
+   ? (PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_ONLY_COMPUTE)
+   : (PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_T);
+                           
    static uint32_t submit_seq;
    const uint64_t cookie =
       PANVK_KBASE_EVT_COOKIE |
@@ -1309,7 +1311,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
    if (batch->vtc_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
       bool ok = panvk_queue_jm_submit_atom(
-         queue, &inval, PANVK_KBASE_ATOM_VERTEX_TILER,
+         queue, &inval, batch->vtc_is_compute ? PANVK_KBASE_ATOM_COMPUTE
+         : PANVK_KBASE_ATOM_VERTEX_TILER,
          panvk_kbase_atom_layout_get(queue), batch->vtc_jc.first_job, false,
          false, 0, NULL);
 
