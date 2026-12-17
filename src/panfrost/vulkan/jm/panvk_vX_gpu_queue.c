@@ -663,9 +663,12 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
     * stays unset; see the correction note on the `jobslot` struct
     * field above for why that's a choice, not an ABI limitation). */
    uint32_t core_req = kind == PANVK_KBASE_ATOM_FRAGMENT
-   : kind == PANVK_KBASE_ATOM_COMPUTE
-   ? (PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_ONLY_COMPUTE)
-   : (PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_T);
+                          ? PANVK_KBASE_JD_REQ_FS
+                          : kind == PANVK_KBASE_ATOM_COMPUTE
+                               ? (PANVK_KBASE_JD_REQ_CS |
+                                  PANVK_KBASE_JD_REQ_ONLY_COMPUTE)
+                               : (PANVK_KBASE_JD_REQ_CS |
+                                  PANVK_KBASE_JD_REQ_T);
                            
    static uint32_t submit_seq;
    const uint64_t cookie =
