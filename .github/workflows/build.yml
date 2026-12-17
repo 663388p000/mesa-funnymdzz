@@ -36,8 +36,8 @@ jobs:
               libclang-22-dev \
               libclc-22-dev \
               libllvmspirvlib-22-dev \
-              libelf-22-dev \
-              spirv-tools-22 \
+              libelf-dev \
+              spirv-tools \
               bison \
               flex \
               libdrm-dev \
