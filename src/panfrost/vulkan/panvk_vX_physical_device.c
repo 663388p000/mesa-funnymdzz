@@ -89,7 +89,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_maintenance8 = PAN_ARCH >= 9,
       .KHR_maintenance9 = PAN_ARCH >= 9,
       .KHR_map_memory2 = PAN_ARCH >= 9,
-      .KHR_multiview = true,
+      .KHR_multiview = PAN_ARCH >= 10,
       .KHR_pipeline_binary = true,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
