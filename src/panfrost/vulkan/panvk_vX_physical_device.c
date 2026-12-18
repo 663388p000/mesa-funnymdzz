@@ -204,7 +204,7 @@ panvk_per_arch(get_physical_device_extensions)(
        * residency/eviction control (UMA, no dedicated VRAM), so
        * VkMemoryPriorityAllocateInfoEXT is accepted and ignored. */
       .EXT_memory_priority = true,
-      .EXT_multi_draw = PAN_ARCH < 10,
+      .EXT_multi_draw = PAN_ARCH < 9,
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
@@ -519,7 +519,7 @@ panvk_per_arch(get_physical_device_features)(
       .maintenance9 = true,
 
       /* VK_EXT_multi_draw */
-      .multiDraw = PAN_ARCH < 10,
+      .multiDraw = PAN_ARCH < 9,
 
       /* VK_EXT_memory_priority */
       .memoryPriority = true,
@@ -815,7 +815,7 @@ get_api_version()
    if (version_override)
       return version_override;
 
-   if (PAN_ARCH >= 10)
+   if (PAN_ARCH >= 9)
       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
    return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
@@ -824,7 +824,7 @@ get_api_version()
 static VkConformanceVersion
 get_conformance_version()
 {
-   if (PAN_ARCH == 10)
+   if (PAN_ARCH == 9)
       return (VkConformanceVersion){1, 4, 1, 2};
 
    return (VkConformanceVersion){0, 0, 0, 0};
