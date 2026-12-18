@@ -122,7 +122,8 @@ panvk_android_get_buffer_mem_reqs(VkDevice dev_handle, VkBuffer buf_handle,
 }
 
 static VkResult
-panvk_android_anb_init(struct panvk_device *dev, VkImageCreateInfo *create_info,
+panvk_android_anb_init(struct panvk_device *dev,
+                       const VkImageCreateInfo *create_info,
                        struct panvk_image *img)
 {
    VkResult result;
@@ -142,9 +143,10 @@ panvk_android_anb_init(struct panvk_device *dev, VkImageCreateInfo *create_info,
       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
    };
 
-   /* create_info is a already local copy from the caller */
-   create_info->pNext = &external_info;
-   return panvk_image_init(img, create_info);
+   /* Keep the caller's pNext chain intact. */
+   VkImageCreateInfo local_create = *create_info;
+   local_create.pNext = &external_info;
+   return panvk_image_init(img, &local_create);
 }
 
 VkResult
@@ -208,15 +210,19 @@ panvk_android_get_wsi_memory(struct panvk_device *dev,
 
    const VkNativeBufferANDROID *anb =
       vk_find_struct_const(bind_info->pNext, NATIVE_BUFFER_ANDROID);
+   if (!anb)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-   /* Inject ANB into the deferred pNext chain to leverage the existing common
-    * Android helper vk_android_get_anb_layout, which could be refactored to
-    * take ANB directly instead.
+   /*
+    * Build a temporary image-create chain. Do not store pointers to stack
+    * structures in android_deferred_create_info.
     */
+   VkImageCreateInfo local_create = *create_info;
    VkNativeBufferANDROID local_anb = *anb;
-   local_anb.pNext = create_info->pNext;
-   create_info->pNext = &local_anb;
-   result = panvk_android_anb_init(dev, create_info, img);
+   local_anb.pNext = local_create.pNext;
+   local_create.pNext = &local_anb;
+
+   result = panvk_android_anb_init(dev, &local_create, img);
    if (result != VK_SUCCESS)
       return result;
 
@@ -262,23 +268,28 @@ panvk_android_ahb_image_init(struct AHardwareBuffer *ahb,
 static int
 get_valid_dma_buf_fd(VkDevice device, const native_handle_t *handle)
 {
+   if (!handle || handle->numFds <= 0)
+      return -1;
+
+   VK_FROM_HANDLE(vk_device, dev, device);
+
    for (int i = 0; i < handle->numFds; i++) {
       int fd = handle->data[i];
-      if (fd < 0) continue;
-
-      // Ensure the fd is seekable (data handle instead of a fence fd)
-      if (lseek(fd, 0, SEEK_END) < 0) continue;
+      if (fd < 0)
+         continue;
 
       VkMemoryFdPropertiesKHR fd_props = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
       };
-      VK_FROM_HANDLE(vk_device, dev, device);
       if (dev->dispatch_table.GetMemoryFdPropertiesKHR(
-            device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fd_props) == VK_SUCCESS) {
+             device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd,
+             &fd_props) == VK_SUCCESS) {
          return fd;
       }
    }
-   return handle->data[0];
+
+   /* Never pass an unverified native-handle fd to the DMA-BUF import path. */
+   return -1;
 }
 
 static VkResult
@@ -290,9 +301,13 @@ panvk_android_import_ahb_memory(VkDevice device,
 {
    VK_FROM_HANDLE(vk_device, dev, device);
    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(ahb);
-   assert(handle && handle->numFds > 0);
-   // int dma_buf_fd = handle->data[0];
+   if (!handle || handle->numFds <= 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
    int dma_buf_fd = get_valid_dma_buf_fd(device, handle);
+   if (dma_buf_fd < 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
    mesa_logi("panvk_android_import_ahb_memory: dma_buf_fd=%d", dma_buf_fd);
    VkResult result;
 
@@ -317,11 +332,10 @@ panvk_android_import_ahb_memory(VkDevice device,
                                                  &mem_reqs);
       if (result == VK_SUCCESS &&
           pAllocateInfo->allocationSize > mem_reqs.size) {
-         /* For AHB VkBuffer import, the allocationSize comes from the raw
-          * external AHB props query and it can be larger than the underlying
-          * buffer memory requirement. So we must respect the allocationSize
-          * for the actual mem import to support mapping the whole AHB size,
-          * and the dedicated buffer info has to be stripped to obey the spec.
+         /*
+          * For AHB VkBuffer import, allocationSize comes from the raw external
+          * AHB props query and can exceed the underlying buffer requirement.
+          * Preserve the requested size and strip dedicated buffer info.
           */
          mem_reqs.size = pAllocateInfo->allocationSize;
          buf_handle = VK_NULL_HANDLE;
@@ -338,7 +352,7 @@ panvk_android_import_ahb_memory(VkDevice device,
 
    /* Override to a compatible memory type if needed. */
    uint32_t mem_type_index = pAllocateInfo->memoryTypeIndex;
-   if (!((1 << mem_type_index) & mem_reqs.memoryTypeBits))
+   if (!((1u << mem_type_index) & mem_reqs.memoryTypeBits))
       mem_type_index = ffs(mem_reqs.memoryTypeBits) - 1;
 
    int dup_fd = os_dupfd_cloexec(dma_buf_fd);
@@ -347,7 +361,8 @@ panvk_android_import_ahb_memory(VkDevice device,
                                : VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   /* Always chain dedicated info for simplicity, since the spec allows both
+   /*
+    * Always chain dedicated info for simplicity, since the spec allows both
     * image and buffer to be VK_NULL_HANDLE.
     */
    const VkMemoryDedicatedAllocateInfo local_dedicated_info = {
@@ -367,7 +382,8 @@ panvk_android_import_ahb_memory(VkDevice device,
       .allocationSize = mem_reqs.size,
       .memoryTypeIndex = mem_type_index,
    };
-   mesa_logi("%s @ %d: fd_info.fd=%d, calling AllocateMemory", __func__, __LINE__, dup_fd);
+   mesa_logi("%s @ %d: fd_info.fd=%d, calling AllocateMemory", __func__,
+             __LINE__, dup_fd);
    result = dev->dispatch_table.AllocateMemory(device, &alloc_info, pAllocator,
                                                pMemory);
    if (result != VK_SUCCESS)
@@ -428,7 +444,8 @@ panvk_android_allocate_ahb_memory(VkDevice device,
    return VK_SUCCESS;
 }
 
-/* The hwvulkan HAL entry point (HAL_MODULE_INFO_SYM, i.e. the "HMI" symbol)
+/*
+ * The hwvulkan HAL entry point (HAL_MODULE_INFO_SYM, i.e. the "HMI" symbol)
  * is provided by the common runtime (src/vulkan/runtime/vk_android.c). Do not
  * define it again in the driver, otherwise libvulkan_panfrost.so fails to link
  * with "duplicate symbol: HMI".
