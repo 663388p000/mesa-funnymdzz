@@ -60,6 +60,14 @@
 #include "pan_kmod_backend.h"
 #include "pan_props.h"
 #include "pan_trace.h"
+   /* Immutable JM routing table parsed from the GPU properties blob during
+    * device creation. Keep real hardware slot IDs; JS_PRESENT is a bitmask
+    * and compact-array indices are not necessarily KBase slot numbers.
+    */
+   bool jm_job_slots_valid;
+   uint32_t jm_job_slot_count;
+   uint8_t jm_job_slot_ids[KBASE_JM_MAX_JOB_SLOTS];
+   uint32_t jm_job_slot_features[KBASE_JM_MAX_JOB_SLOTS];
 
 /* Note: drm-uapi/mali_kbase_ioctl.h (included above) is this tree's own
  * hand-assembled, unified kbase uAPI header -- it already defines both
@@ -200,7 +208,27 @@ kbase_kmod_supports_dmabuf(const struct pan_kmod_dev *dev)
 
    return kbase_dev->dma_heap_fd >= 0;
 }
+bool
+kbase_kmod_get_jm_job_slots(const struct pan_kmod_dev *dev,
+                            uint32_t *slot_count, uint8_t *slot_ids,
+                            uint32_t *features)
+{
+   if (!dev || dev->ops != &kbase_kmod_ops || !slot_count || !slot_ids ||
+       !features)
+      return false;
 
+   const struct kbase_kmod_dev *kbase_dev =
+      container_of(dev, const struct kbase_kmod_dev, base);
+   if (kbase_dev->is_csf || !kbase_dev->jm_job_slots_valid)
+      return false;
+
+   *slot_count = kbase_dev->jm_job_slot_count;
+   memcpy(slot_ids, kbase_dev->jm_job_slot_ids,
+          *slot_count * sizeof(*slot_ids));
+   memcpy(features, kbase_dev->jm_job_slot_features,
+          *slot_count * sizeof(*features));
+   return true;
+}
 /* -------------------------------------------------------------------------
  * GPU properties blob parsing helpers
  * ---------------------------------------------------------------------- */
