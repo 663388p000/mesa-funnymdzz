@@ -1264,38 +1264,12 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       mesa_loge("kbase: failed to read GPU properties");
       goto err_unmap_tracking;
    }
-
-   /* Initialise the JIT allocator.  This must happen before any allocation
-    * is made: besides setting up JIT, on 64-bit clients this is what carves
-    * the CUSTOM_VA zone out of the top of the SAME_VA zone
-    * (kbase_region_tracker_init_jit_64) — and kernel-internal allocations
-    * such as tiler heap contexts/chunks come from that zone, so without it
-    * KBASE_IOCTL_CS_TILER_HEAP_INIT fails with ENOMEM.  Parameters match
-    * panfork's.  Failure is non-fatal for enumeration but breaks tiler
-    * heaps, so warn. */
-   struct kbase_ioctl_mem_jit_init jit_init = {
-      .va_pages = 1ull << 25, /* matches panfork: ~128GB of JIT/CUSTOM_VA space */
-      .max_allocations = 255,
-      .phys_pages = 1ull << 20,
-   };
-   if (ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit_init)) {
-      mesa_logw("kbase: KBASE_IOCTL_MEM_JIT_INIT failed: %s "
-                "(tiler heap creation will not work)", strerror(errno));
-   }
-
-   /* Initialise the EXEC_VA zone so that GPU-executable allocations
-    * (shader BOs) are possible.  4G of executable VA (0x100000 pages)
-    * matches what panfork uses.
-    *
-    * On CSF uAPI >= 1.9 the kernel carves out EXEC_VA automatically when
-    * the context is created, and calling this ioctl again is rejected with
-    * -EPERM ("zone already initialised") -- that is expected, not an
-    * error. Calling it unconditionally regardless of flavour/version, as
-    * before, means that expected -EPERM and a genuine failure on a
-    * flavour/version that *does* need the explicit call (JM, or CSF < 1.9)
-    * both print the exact same warning, which is what made the JM failure
-    * on this device look like "normal" CSF behaviour in the log. Skip the
-    * call in the auto-init case so a real failure elsewhere is unambiguous. */
+   /* Initialise EXEC_VA before JIT_INIT.  On Valhall JM (including the
+    * Mali-G57) kbase carves EXEC_VA from SAME_VA and refuses to initialise
+    * it once JIT has created CUSTOM_VA (EPERM).  CSF uAPI >= 1.9 creates
+    * EXEC_VA automatically, so skipping the ioctl there remains correct.
+    * Keep the 4 GiB / 0x100000-page size used by panfork and validated on
+    * Mali-G57; reducing this to a tiny zone can exhaust executable VA. */
    bool csf_auto_exec_va =
       is_csf && (ver.major > 1 || (ver.major == 1 && ver.minor >= 9));
 
@@ -1339,6 +1313,18 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
                    "bug)", strerror(errno));
       }
    }
+   /* Initialise JIT only after EXEC_VA.  JIT creates CUSTOM_VA, which is
+    * needed by kbase's internal tiler-heap allocations. */
+   struct kbase_ioctl_mem_jit_init jit_init = {
+      .va_pages = 1ull << 25, /* matches panfork: ~128GB of JIT/CUSTOM_VA space */
+      .max_allocations = 255,
+      .phys_pages = 1ull << 20,
+   };
+   if (ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit_init)) {
+      mesa_logw("kbase: KBASE_IOCTL_MEM_JIT_INIT failed: %s "
+               "(tiler heap creation will not work)", strerror(errno));
+   }
+
 
    struct kbase_kmod_dev *kbase_dev =
       pan_kmod_alloc(allocator, sizeof(*kbase_dev));
