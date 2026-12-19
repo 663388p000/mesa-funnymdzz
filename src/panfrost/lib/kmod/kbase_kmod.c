@@ -60,14 +60,6 @@
 #include "pan_kmod_backend.h"
 #include "pan_props.h"
 #include "pan_trace.h"
-   /* Immutable JM routing table parsed from the GPU properties blob during
-    * device creation. Keep real hardware slot IDs; JS_PRESENT is a bitmask
-    * and compact-array indices are not necessarily KBase slot numbers.
-    */
-   bool jm_job_slots_valid;
-   uint32_t jm_job_slot_count;
-   uint8_t jm_job_slot_ids[KBASE_JM_MAX_JOB_SLOTS];
-   uint32_t jm_job_slot_features[KBASE_JM_MAX_JOB_SLOTS];
 
 /* Note: drm-uapi/mali_kbase_ioctl.h (included above) is this tree's own
  * hand-assembled, unified kbase uAPI header -- it already defines both
@@ -114,6 +106,15 @@ struct kbase_kmod_dev {
     * back off dev->driver.version) to keep the two command-submission
     * models mutually exclusive for the lifetime of the device. */
    bool is_csf;
+
+   /* Immutable JM routing table parsed from the GPU properties blob during
+    * device creation. Keep real hardware slot IDs; JS_PRESENT is a bitmask
+    * and compact-array indices are not necessarily KBase slot numbers.
+    */
+   bool jm_job_slots_valid;
+   uint32_t jm_job_slot_count;
+   uint8_t jm_job_slot_ids[KBASE_JM_MAX_JOB_SLOTS];
+   uint32_t jm_job_slot_features[KBASE_JM_MAX_JOB_SLOTS];
 
    /* Whether the EXEC_VA zone is actually usable for GPU-executable
     * allocations: either the kernel auto-initialised it (modern CSF, uAPI
