@@ -17,6 +17,14 @@ struct drm_panthor_csif_info;
 
 struct pan_kmod_dev;
 
+/* Return the immutable JM job-slot table cached from GET_GPUPROPS during
+ * device creation. This avoids two GET_GPUPROPS ioctls and a heap allocation
+ * on every automatically-routed atom submission.
+ */
+bool kbase_kmod_get_jm_job_slots(const struct pan_kmod_dev *dev,
+                                uint32_t *slot_count, uint8_t *slot_ids,
+                                uint32_t *features);
+
 /* CSF interface information for a kbase CSF device, presented in the
  * panthor uAPI layout so CSF-generic code can consume either backend.
  * Filled from KBASE_IOCTL_CS_GET_GLB_IFACE at device-create time.
