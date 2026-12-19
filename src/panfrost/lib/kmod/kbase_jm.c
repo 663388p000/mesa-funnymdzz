@@ -268,12 +268,13 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
          return -1;
       }
    }
-}
+
    if (jobslot >= KBASE_JM_MAX_JOB_SLOTS) {
       mesa_loge("kbase_jm: invalid job slot %d", jobslot);
       errno = EINVAL;
-     return -1;
-    }
+      return -1;
+   }
+
    uint8_t atom_id = next_atom_id++;
    if (next_atom_id == 0)
       next_atom_id = 1;
