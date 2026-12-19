@@ -37,7 +37,6 @@ enum kbase_gfx_dev_kind kbase_gfx_dev_kind(const struct pan_kmod_dev *dev);
 #define KBASE_JM_JSn_FEATURE_COMPUTE        (1u << 4)
 #define KBASE_JM_JSn_FEATURE_VERTEX         KBASE_JM_JSn_FEATURE_COMPUTE
 #define KBASE_JM_JSn_FEATURE_TILER          (1u << 7)
-#define KBASE_JM_JSn_FEATURE_COMPUTE        (1u << 10)
 #define KBASE_JM_JSn_FEATURE_FRAGMENT       (1u << 9)
 
 struct kbase_jm_job_slot_info {
