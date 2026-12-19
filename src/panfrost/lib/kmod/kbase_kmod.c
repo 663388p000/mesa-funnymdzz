@@ -1417,6 +1417,26 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    }
 
    kbase_dev_query_props(kbase_dev, props_buf, props_size);
+   if (!is_csf) {
+      /* JS_PRESENT and JS_FEATURES_n are raw GPU properties 34 and 35+n.
+       * Cache them from this already-fetched blob; never re-query them on
+       * the per-atom submission path.
+       */
+      const uint32_t js_present =
+         (uint32_t)kbase_gpuprop_get(props_buf, props_size, 34, 0);
+
+      for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
+         if (!(js_present & (1u << slot)))
+            continue;
+
+         const uint32_t i = kbase_dev->jm_job_slot_count++;
+         kbase_dev->jm_job_slot_ids[i] = slot;
+         kbase_dev->jm_job_slot_features[i] =
+            (uint32_t)kbase_gpuprop_get(props_buf, props_size, 35 + slot, 0);
+      }
+
+      kbase_dev->jm_job_slots_valid = kbase_dev->jm_job_slot_count != 0;
+   }
    free(props_buf);
 
    const char *dma_heap = getenv("PANVK_KBASE_DMA_HEAP");
