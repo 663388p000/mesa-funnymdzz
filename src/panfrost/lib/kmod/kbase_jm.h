@@ -26,14 +26,23 @@ enum kbase_gfx_dev_kind kbase_gfx_dev_kind(const struct pan_kmod_dev *dev);
 
 #define KBASE_JM_MAX_JOB_SLOTS 16
 
+/* Bit positions decoded by r54p1 mali_kbase_gpuprops.c:
+ * write_value=2, cache_flush=3, compute_shader=4, tiler=7,
+ * fragment_shader=9. Vertex/geometry jobs use a compute-capable slot.
+ */
+
 #define KBASE_JM_JSn_FEATURE_NULL           (1u << 1)
-#define KBASE_JM_JSn_FEATURE_VERTEX         (1u << 2)
+#define KBASE_JM_JSn_FEATURE_WRITE_VALUE    (1u << 2)
+#define KBASE_JM_JSn_FEATURE_CACHE_FLUSH    (1u << 3)
+#define KBASE_JM_JSn_FEATURE_COMPUTE        (1u << 4)
+#define KBASE_JM_JSn_FEATURE_VERTEX         KBASE_JM_JSn_FEATURE_COMPUTE
 #define KBASE_JM_JSn_FEATURE_TILER          (1u << 7)
-#define KBASE_JM_JSn_FEATURE_FRAGMENT       (1u << 12)
 #define KBASE_JM_JSn_FEATURE_COMPUTE        (1u << 10)
+#define KBASE_JM_JSn_FEATURE_FRAGMENT       (1u << 9)
 
 struct kbase_jm_job_slot_info {
    uint32_t slot_count;
+   uint8_t slot_ids[KBASE_JM_MAX_JOB_SLOTS];
    uint32_t features[KBASE_JM_MAX_JOB_SLOTS];
 };
 
