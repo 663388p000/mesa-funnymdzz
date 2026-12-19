@@ -7,6 +7,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stddef.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -26,7 +27,25 @@
 #include "kbase_jm.h"
 
 #include "pan_kmod.h"
-
+/* KBase r54p1 / JM uAPI 11.46 ABI checks. The kernel accepts both atom v2
+ * (56 bytes) and v3/base_jd_atom (64 bytes); this backend submits v3.
+ */
+_Static_assert(sizeof(struct kbase_ioctl_version_check) == 4,
+               "KBase version-check ABI mismatch");
+_Static_assert(sizeof(struct kbase_ioctl_job_submit) == 16,
+               "KBase job-submit ioctl ABI mismatch");
+_Static_assert(sizeof(struct kbase_ioctl_mem_exec_init) == 8,
+               "KBase EXEC_INIT ABI mismatch");
+_Static_assert(sizeof(struct kbase_ioctl_mem_jit_init) == 24,
+               "KBase JIT_INIT ABI mismatch");
+_Static_assert(sizeof(struct kbase_ioctl_soft_event_update) == 16,
+               "KBase soft-event ioctl ABI mismatch");
+_Static_assert(sizeof(struct base_jd_atom_v2) == 56,
+               "KBase JM atom v2 ABI mismatch");
+_Static_assert(sizeof(base_jd_atom) == 64,
+               "KBase JM atom v3 ABI mismatch");
+_Static_assert(sizeof(struct base_jd_event_v2) == 24,
+               "KBase JM event ABI mismatch");
 extern const struct pan_kmod_ops kbase_kmod_ops;
 
 enum kbase_gfx_dev_kind
@@ -129,39 +148,43 @@ kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
    memset(out, 0, sizeof(*out));
-
-   size_t props_size = 0;
-   uint8_t *props = kbase_jm_get_gpuprops(dev->fd, &props_size);
-   if (!props)
-      return -1;
-
-   uint32_t js_present =
-      (uint32_t)kbase_jm_gpuprop_get(props, props_size,
-                                     KBASE_JM_GPUPROP_RAW_JS_PRESENT, 0);
-
-   uint32_t slot_count = 0;
-   for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
-      if (!(js_present & (1u << slot)))
-         continue;
-
-      out->features[slot_count] = (uint32_t)kbase_jm_gpuprop_get(
-         props, props_size, KBASE_JM_GPUPROP_RAW_JS_FEATURES_0 + slot, 0);
-      slot_count++;
+   
+      /* Fast path: reuse the properties already fetched at device creation.
+    * Keep the ioctl fallback for any future KBase backend without a cache.
+    */
+   if (!kbase_kmod_get_jm_job_slots(dev, &out->slot_count, out->slot_ids,
+                                   out->features)) {
+      size_t props_size = 0;
+      uint8_t *props = kbase_jm_get_gpuprops(dev->fd, &props_size);
+      if (!props)
+         return -1;
+         
+         uint32_t js_present =
+         (uint32_t)kbase_jm_gpuprop_get(props, props_size,
+                                        KBASE_JM_GPUPROP_RAW_JS_PRESENT, 0);
+                                        
+         for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
+         if (!(js_present & (1u << slot)))
+            continue;
+            
+      const uint32_t i = out->slot_count++;
+         out->slot_ids[i] = slot;
+         out->features[i] = (uint32_t)kbase_jm_gpuprop_get(
+            props, props_size, KBASE_JM_GPUPROP_RAW_JS_FEATURES_0 + slot, 0);
+      }
+      free(props);
    }
 
-   out->slot_count = slot_count;
-   free(props);
-
-   if (slot_count == 0) {
+   if (out->slot_count == 0) {
       mesa_loge("kbase_jm: JS_PRESENT reported zero job slots");
       errno = EIO;
       return -1;
    }
 
-   mesa_logd("kbase_jm: %u job slot(s), JS_PRESENT=0x%x", slot_count,
-             js_present);
-   for (uint32_t i = 0; i < slot_count; i++)
-      mesa_logd("kbase_jm:   JS%u features=0x%08x%s%s%s%s", i,
+   mesa_logd("kbase_jm: %u job slot(s)", out->slot_count);
+   for (uint32_t i = 0; i < out->slot_count; i++)
+      mesa_logd("kbase_jm:   JS%u features=0x%08x%s%s%s%s",
+                 out->slot_ids[i],
                 out->features[i],
                 (out->features[i] & KBASE_JM_JSn_FEATURE_VERTEX) ? " VERTEX" : "",
                 (out->features[i] & KBASE_JM_JSn_FEATURE_TILER) ? " TILER" : "",
@@ -177,7 +200,7 @@ kbase_jm_pick_slot(const struct kbase_jm_job_slot_info *slots,
 {
    for (uint32_t i = 0; i < slots->slot_count; i++) {
       if ((slots->features[i] & required) == required)
-         return (int)i;
+         return (int)slots->slot_ids[i];
    }
    return -1;
 }
@@ -189,7 +212,7 @@ kbase_jm_core_req_for_kind(enum kbase_jm_atom_kind kind)
 {
    switch (kind) {
    case KBASE_JM_ATOM_VERTEX_TILER:
-      return BASE_JD_REQ_FS | BASE_JD_REQ_T;
+      return BASE_JD_REQ_CS | BASE_JD_REQ_T;
    case KBASE_JM_ATOM_FRAGMENT:
       return BASE_JD_REQ_FS;
    case KBASE_JM_ATOM_COMPUTE:
@@ -203,7 +226,7 @@ kbase_jm_required_js_features(enum kbase_jm_atom_kind kind)
 {
    switch (kind) {
    case KBASE_JM_ATOM_VERTEX_TILER:
-      return KBASE_JM_JSn_FEATURE_VERTEX | KBASE_JM_JSn_FEATURE_TILER;
+      return KBASE_JM_JSn_FEATURE_COMPUTE | KBASE_JM_JSn_FEATURE_TILER;
    case KBASE_JM_ATOM_FRAGMENT:
       return KBASE_JM_JSn_FEATURE_FRAGMENT;
    case KBASE_JM_ATOM_COMPUTE:
@@ -245,7 +268,12 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
          return -1;
       }
    }
-
+}
+   if (jobslot >= KBASE_JM_MAX_JOB_SLOTS) {
+      mesa_loge("kbase_jm: invalid job slot %d", jobslot);
+      errno = EINVAL;
+     return -1;
+    }
    uint8_t atom_id = next_atom_id++;
    if (next_atom_id == 0)
       next_atom_id = 1;
