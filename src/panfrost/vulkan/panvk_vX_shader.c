@@ -113,6 +113,11 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
    case nir_intrinsic_load_raw_vertex_offset:
       val = load_sysval(b, graphics, bit_size, vs.raw_vertex_offset);
       break;
+#endif
+
+#if PAN_ARCH < 10
+   /* The JM backends (Bifrost and Valhall) issue one draw per layer/view and
+    * pass the index through the layer_id sysval. */
    case nir_intrinsic_load_layer_id:
       assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       val = load_sysval(b, graphics, bit_size, layer_id);
@@ -131,11 +136,11 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       if (PAN_ARCH >= 10)
          return false;
 
-      /* TODO: We only implement single-draw direct and indirect draws, so this
-       * is sufficient. We'll revisit this when we get around to implementing
-       * multidraw. */
+      /* The JM backends record every draw of a multi-draw (vkCmdDrawMulti*EXT
+       * and drawCount > 1 indirect draws) as a separate draw and pass its
+       * index through a sysval. */
       assert(b->shader->info.stage == MESA_SHADER_VERTEX);
-      val = nir_imm_int(b, 0);
+      val = load_sysval(b, graphics, bit_size, vs.draw_id);
       break;
 
    case nir_intrinsic_load_printf_buffer_address:
@@ -1426,8 +1431,10 @@ panvk_compile_shader(struct panvk_device *dev,
          const enum panvk_vs_variant v = compile_order[pass];
          struct panvk_shader_variant *variant = &shader->variants[v];
 
+         /* The XFB variant is a NO-IDVS vertex shader launched through a
+          * compute job; Bifrost has no such path, Valhall (JM and CSF) has. */
          if (v == PANVK_VS_VARIANT_XFB &&
-             (PAN_ARCH < 10 || info->nir->xfb_info == NULL))
+             (PAN_ARCH < 9 || info->nir->xfb_info == NULL))
             continue;
 
          /* The hardware variant consumes the original NIR. */
