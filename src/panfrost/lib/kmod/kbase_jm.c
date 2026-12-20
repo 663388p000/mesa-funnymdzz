@@ -371,19 +371,18 @@ kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
       errno = EIO;
       return -1;
    }
-
    if (out_event) {
-      memset(out_event, 0, sizeof(*out_event));
-      out_event->event_code = event.event_code;
-      out_event->atom_number = event.atom_number;
-      memcpy(out_event->udata, event.udata, sizeof(out_event->udata));
-   }
+   memset(out_event, 0, sizeof(*out_event));
+   out_event->event_code = event.event_code;
+   out_event->atom_number = event.atom_number;
+   out_event->udata[0] = event.udata.data[0];
+   out_event->udata[1] = event.udata.data[1];
+}
 
-   mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
-             "udata=0x%" PRIx64 ",0x%" PRIx64,
-             event.atom_number, event.event_code, event.udata[0],
-             event.udata[1]);
-
+mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
+          "udata=0x%" PRIx64 ",0x%" PRIx64,
+          event.atom_number, event.event_code,
+          event.udata.data[0], event.udata.data[1]);
    return 1;
 }
 
