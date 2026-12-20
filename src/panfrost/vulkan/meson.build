@@ -98,6 +98,14 @@ jm_files = [
   'jm/panvk_vX_gpu_queue.c',
 ]
 
+# Features only the Valhall job manager implements (VK_EXT_conditional_rendering
+# and VK_EXT_transform_feedback). Bifrost JM has neither.
+jm_v9_archs = [9]
+jm_v9_files = [
+  'jm/panvk_vX_cmd_cond_render.c',
+  'jm/panvk_vX_cmd_xfb.c',
+]
+
 csf_archs = [10, 12, 13, 14]
 csf_inc_dir = ['csf']
 csf_files = [
@@ -160,6 +168,9 @@ foreach arch : [6, 7, 9, 10, 12, 13, 14]
   if arch in jm_archs
     inc_panvk_per_arch += jm_inc_dir
     per_arch_files += jm_files
+    if arch in jm_v9_archs
+      per_arch_files += jm_v9_files
+    endif
   elif arch in csf_archs
     inc_panvk_per_arch += csf_inc_dir
     per_arch_files += csf_files
