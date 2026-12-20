@@ -41,10 +41,18 @@ _Static_assert(sizeof(struct kbase_ioctl_mem_jit_init) == 24,
                "KBase JIT_INIT ABI mismatch");
 _Static_assert(sizeof(struct kbase_ioctl_soft_event_update) == 16,
                "KBase soft-event ioctl ABI mismatch");
-_Static_assert(sizeof(struct base_jd_atom_v2) == 56,
-               "KBase JM atom v2 ABI mismatch");
 _Static_assert(sizeof(base_jd_atom) == 64,
                "KBase JM atom v3 ABI mismatch");
+_Static_assert(offsetof(base_jd_atom, seq_nr) == 0,
+               "KBase JM V3 seq_nr offset mismatch");
+_Static_assert(offsetof(base_jd_atom, jc) == 8,
+               "KBase JM V3 jc offset mismatch");
+_Static_assert(offsetof(base_jd_atom, udata) == 16,
+               "KBase JM V3 udata offset mismatch");
+_Static_assert(offsetof(base_jd_atom, atom_number) == 44,
+               "KBase JM V3 atom_number offset mismatch");
+_Static_assert(offsetof(base_jd_atom, core_req) == 48,
+               "KBase JM V3 core_req offset mismatch");
 _Static_assert(sizeof(struct base_jd_event_v2) == 24,
                "KBase JM event ABI mismatch");
 extern const struct pan_kmod_ops kbase_kmod_ops;
@@ -324,11 +332,19 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
       atom.pre_dep[0].dependency_type = BASE_JD_DEP_TYPE_DATA;
    }
 
-   struct kbase_ioctl_job_submit submit = {
+      /* KBase selects V3 strictly from this stride. Never submit a V2-sized
++    * buffer or use sizeof(struct base_jd_atom_v2) here.
++    */
++   const uint32_t atom_stride = sizeof(base_jd_atom);
++   struct kbase_ioctl_job_submit submit = {
       .addr = (uintptr_t)&atom,
       .nr_atoms = 1,
-      .stride = sizeof(atom),
+      .stride = atom_stride,
    };
+   +   mesa_logd("kbase_jm: V3 submit sizeof=%zu stride=%u seq=%" PRIu64
+             " atom=%u jc=0x%" PRIx64,
+             sizeof(atom), atom_stride, (uint64_t)atom.seq_nr,
+             atom.atom_number, (uint64_t)atom.jc);
 
    if (ioctl(dev->fd, KBASE_IOCTL_JOB_SUBMIT, &submit)) {
       mesa_loge("kbase_jm: KBASE_IOCTL_JOB_SUBMIT failed: %s",
