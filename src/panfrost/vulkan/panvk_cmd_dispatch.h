@@ -114,6 +114,14 @@ VkResult panvk_per_arch(jm_emit_compute_job)(
    const struct pan_compute_dim *dim, uint64_t res_table, uint64_t fau_ptr,
    uint32_t fau_count, uint64_t tsd, bool barrier, bool suppress_prefetch,
    unsigned local_dep, unsigned global_dep);
+
+/* Launch a vertex shader (given by its SPD) as a compute job, one thread per
+ * vertex and per instance. Used by transform feedback. */
+VkResult panvk_per_arch(jm_emit_vertex_compute_job)(
+   struct panvk_cmd_buffer *cmdbuf, uint64_t spd,
+   const struct pan_compute_dim *dim, uint32_t attribute_offset,
+   uint64_t res_table, uint64_t fau_ptr, uint32_t fau_count, uint64_t tsd,
+   void **job_out);
 #endif
 
 #endif
