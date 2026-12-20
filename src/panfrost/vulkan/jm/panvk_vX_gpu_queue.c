@@ -289,7 +289,7 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
    }
    queue->jm_last_atom = (uint8_t)atom_number;
 
-   const int64_t deadline_ns =
+      int64_t deadline_ns =
       os_time_get_nano() +
       (timeout_ns > 0 ? timeout_ns : panvk_kbase_atom_timeout_ns());
    const bool verify = force_verify || panvk_kbase_verify_enabled();
