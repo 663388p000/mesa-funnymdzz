@@ -1155,22 +1155,232 @@ panvk_jm_map_indirect_args(struct panvk_device *dev,
    return (const uint32_t *)ptr;
 }
 
-/* Valhall/JM has no hardware (or GPU-kernel) path to read indirect draw /
- * dispatch arguments, so they are resolved here, on the CPU, right before the
- * batch is handed to the kernel. Submission is synchronous: every earlier
- * atom -- including the ones that produced the indirect buffer's contents --
- * has completed by now. See struct panvk_jm_indirect_fixup. */
-static void
-panvk_jm_resolve_indirect(struct panvk_device *dev, struct panvk_batch *batch)
-{
+/* State shared by the fixups of one batch while they are resolved. */
+struct panvk_jm_resolve_ctx {
+   struct panvk_device *dev;
+   struct panvk_cmd_buffer *cmdbuf;
+
    /* vkCmdDraw*IndirectCount records maxDrawCount fixups that all share the
     * same count word; read it once instead of once per recorded draw. */
-   const struct panvk_buffer *cached_count_buffer = NULL;
-   uint64_t cached_count_offset = 0;
-   uint32_t cached_draw_count = 0;
+   const struct panvk_buffer *count_buffer;
+   uint64_t count_offset;
+   uint32_t draw_count;
+
+   /* Same for the conditional rendering predicate, which is shared by every
+    * job recorded under one vkCmdBeginConditionalRenderingEXT. */
+   const struct panvk_buffer *pred_buffer;
+   uint64_t pred_offset;
+   uint32_t pred_value;
+   bool pred_valid;
+};
+
+static bool
+panvk_jm_read_u32(struct panvk_device *dev, const struct panvk_buffer *buffer,
+                  uint64_t offset, uint32_t *out)
+{
+   void *unmap_base;
+   size_t unmap_size;
+   const uint32_t *src = panvk_jm_map_indirect_args(
+      dev, buffer, offset, sizeof(uint32_t), &unmap_base, &unmap_size);
+
+   if (!src)
+      return false;
+
+   *out = *src;
+
+   if (unmap_base)
+      pan_kmod_bo_munmap(buffer->mem->bo, unmap_base, unmap_size);
+
+   return true;
+}
+
+static bool
+panvk_jm_write_u32(struct panvk_device *dev, const struct panvk_buffer *buffer,
+                   uint64_t offset, uint32_t value)
+{
+   void *unmap_base;
+   size_t unmap_size;
+   const uint32_t *ptr = panvk_jm_map_indirect_args(
+      dev, buffer, offset, sizeof(uint32_t), &unmap_base, &unmap_size);
+
+   if (!ptr)
+      return false;
+
+   /* The mapping is read/write, panvk_jm_map_indirect_args() just hands out
+    * a const pointer because most of its callers only read. */
+   uint32_t *dst = (uint32_t *)(uintptr_t)ptr;
+   *dst = value;
+
+   pan_kmod_queue_bo_map_sync(buffer->mem->bo, buffer->mem_offset + offset, dst,
+                              sizeof(uint32_t),
+                              PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+
+   if (unmap_base)
+      pan_kmod_bo_munmap(buffer->mem->bo, unmap_base, unmap_size);
+
+   return true;
+}
+
+/* Flip the header between NULL and the real job type. The job keeps its state
+ * across re-submissions of the command buffer, so only touch it when the
+ * answer changed. */
+static void
+panvk_jm_set_job_enabled(struct panvk_jm_indirect_fixup *f, bool run)
+{
+   if (run == f->enabled)
+      return;
+
+   uint32_t *hdr = f->job;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(f->type_xor); i++)
+      hdr[i] ^= f->type_xor[i];
+
+   f->enabled = run;
+}
+
+/* VK_EXT_conditional_rendering: does a job recorded under `cond` execute? */
+static bool
+panvk_jm_cond_passes(struct panvk_jm_resolve_ctx *ctx,
+                     const struct panvk_jm_cond_ref *cond)
+{
+   if (!cond->buffer)
+      return true;
+
+   if (!ctx->pred_valid || ctx->pred_buffer != cond->buffer ||
+       ctx->pred_offset != cond->offset) {
+      ctx->pred_buffer = cond->buffer;
+      ctx->pred_offset = cond->offset;
+      ctx->pred_valid =
+         panvk_jm_read_u32(ctx->dev, cond->buffer, cond->offset,
+                           &ctx->pred_value);
+
+      if (!ctx->pred_valid)
+         mesa_loge("panvk: couldn't read back the conditional rendering "
+                   "predicate; rendering unconditionally");
+   }
+
+   if (!ctx->pred_valid)
+      return true;
+
+   /* Non-inverted: execute when the value != 0. Inverted: when it's 0. */
+   return (ctx->pred_value != 0) != cond->inverted;
+}
+
+/* vkCmdBeginTransformFeedbackEXT: continue from the counter buffers, or start
+ * from scratch. */
+static void
+panvk_jm_resolve_xfb_begin(struct panvk_jm_resolve_ctx *ctx,
+                           const struct panvk_jm_indirect_fixup *f)
+{
+   for (unsigned i = 0; i < PANVK_MAX_XFB_BUFFERS; i++) {
+      uint32_t offset = 0;
+
+      if (f->xfb_ctl.counters[i].buffer &&
+          !panvk_jm_read_u32(ctx->dev, f->xfb_ctl.counters[i].buffer,
+                             f->xfb_ctl.counters[i].offset, &offset)) {
+         mesa_loge("panvk: couldn't read back a transform feedback counter "
+                   "buffer; capturing from offset 0");
+         offset = 0;
+      }
+
+      ctx->cmdbuf->xfb_cpu.running[i] = offset;
+   }
+}
+
+/* vkCmdEndTransformFeedbackEXT: hand the final byte offsets to the counter
+ * buffers. The capture size is known here already, it only depends on the
+ * recorded draws. */
+static void
+panvk_jm_resolve_xfb_end(struct panvk_jm_resolve_ctx *ctx,
+                         const struct panvk_jm_indirect_fixup *f)
+{
+   for (unsigned i = 0; i < PANVK_MAX_XFB_BUFFERS; i++) {
+      if (!f->xfb_ctl.counters[i].buffer)
+         continue;
+
+      if (!panvk_jm_write_u32(ctx->dev, f->xfb_ctl.counters[i].buffer,
+                              f->xfb_ctl.counters[i].offset,
+                              ctx->cmdbuf->xfb_cpu.running[i]))
+         mesa_loge("panvk: couldn't write a transform feedback counter "
+                   "buffer");
+   }
+
+   /* What we just wrote could be a predicate or a draw count. */
+   ctx->pred_valid = false;
+   ctx->count_buffer = NULL;
+}
+
+/* The transform feedback compute job of a draw: tell it where in each bound
+ * buffer it has to capture and move the running offsets forward. */
+static void
+panvk_jm_resolve_xfb_draw(struct panvk_jm_resolve_ctx *ctx,
+                          struct panvk_jm_indirect_fixup *f)
+{
+   uint32_t *running = ctx->cmdbuf->xfb_cpu.running;
+   bool run = panvk_jm_cond_passes(ctx, &f->cond);
+
+   /* The shader writes wherever it is told to: never let it run past the end
+    * of a bound range. (A capture that doesn't fit is dropped as a whole
+    * instead of being truncated at a primitive boundary.) */
+   for (unsigned i = 0; run && i < PANVK_MAX_XFB_BUFFERS; i++) {
+      if (f->xfb_draw.bytes[i] &&
+          (uint64_t)running[i] + f->xfb_draw.bytes[i] > f->xfb_draw.size[i])
+         run = false;
+   }
+
+   if (run) {
+      for (unsigned i = 0; i < PANVK_MAX_XFB_BUFFERS; i++) {
+         f->xfb_draw.cell[i] = running[i];
+         running[i] += f->xfb_draw.bytes[i];
+      }
+   }
+
+   panvk_jm_set_job_enabled(f, run);
+}
+
+/* Valhall/JM has no hardware (or GPU-kernel) path to read indirect draw /
+ * dispatch arguments, no predication and no command stream to move transform
+ * feedback byte counters around, so all of that is resolved here, on the CPU,
+ * right before the batch is handed to the kernel. Submission is synchronous:
+ * every earlier atom -- including the ones that produced the indirect buffer's
+ * (or the predicate's, or the counter buffer's) contents -- has completed by
+ * now. The fixups are processed in the order they were recorded. See struct
+ * panvk_jm_indirect_fixup. */
+static void
+panvk_jm_resolve_indirect(struct panvk_device *dev,
+                          struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_batch *batch)
+{
+   struct panvk_jm_resolve_ctx ctx = {.dev = dev, .cmdbuf = cmdbuf};
 
    util_dynarray_foreach(&batch->indirect_fixups,
                          struct panvk_jm_indirect_fixup, f) {
+      switch (f->kind) {
+      case PANVK_JM_XFB_BEGIN:
+         panvk_jm_resolve_xfb_begin(&ctx, f);
+         continue;
+      case PANVK_JM_XFB_END:
+         panvk_jm_resolve_xfb_end(&ctx, f);
+         continue;
+      case PANVK_JM_JOB_XFB:
+         panvk_jm_resolve_xfb_draw(&ctx, f);
+         continue;
+      case PANVK_JM_JOB_PREDICATED:
+         panvk_jm_set_job_enabled(f, panvk_jm_cond_passes(&ctx, &f->cond));
+         continue;
+      default:
+         break;
+      }
+
+      /* From here on f is an indirect dispatch or draw. A job that the
+       * predicate discards doesn't need its arguments read at all (they may
+       * legitimately be garbage in that case). */
+      if (!panvk_jm_cond_passes(&ctx, &f->cond)) {
+         panvk_jm_set_job_enabled(f, false);
+         continue;
+      }
+
       uint32_t args[5] = {0};
       uint32_t nwords;
 
@@ -1194,30 +1404,19 @@ panvk_jm_resolve_indirect(struct panvk_device *dev, struct panvk_batch *batch)
        * may legitimately lie outside the buffer). */
       bool past_count = false;
       if (f->count_buffer) {
-         if (cached_count_buffer != f->count_buffer ||
-             cached_count_offset != f->count_offset) {
-            const uint32_t *csrc = panvk_jm_map_indirect_args(
-               dev, f->count_buffer, f->count_offset, sizeof(uint32_t),
-               &unmap_base, &unmap_size);
+         if (ctx.count_buffer != f->count_buffer ||
+             ctx.count_offset != f->count_offset) {
+            ctx.count_buffer = f->count_buffer;
+            ctx.count_offset = f->count_offset;
+            ctx.draw_count = 0;
 
-            cached_count_buffer = f->count_buffer;
-            cached_count_offset = f->count_offset;
-            cached_draw_count = 0;
-
-            if (csrc) {
-               cached_draw_count = *csrc;
-
-               if (unmap_base) {
-                  struct panvk_device_memory *cmem = f->count_buffer->mem;
-                  pan_kmod_bo_munmap(cmem->bo, unmap_base, unmap_size);
-               }
-            } else {
+            if (!panvk_jm_read_u32(dev, f->count_buffer, f->count_offset,
+                                   &ctx.draw_count))
                mesa_loge("panvk: couldn't read back the indirect draw count; "
                          "draws skipped");
-            }
          }
 
-         past_count = f->count_index >= cached_draw_count;
+         past_count = f->count_index >= ctx.draw_count;
       }
 
       const uint32_t *src = NULL;
@@ -1245,17 +1444,7 @@ panvk_jm_resolve_indirect(struct panvk_device *dev, struct panvk_batch *batch)
                    "command skipped");
       }
 
-      /* Flip the header between NULL and the real job type. The job keeps
-       * its state across re-submissions of the command buffer, so only touch
-       * it when the answer changed. */
-      if (run != f->enabled) {
-         uint32_t *hdr = f->job;
-
-         for (unsigned i = 0; i < ARRAY_SIZE(f->type_xor); i++)
-            hdr[i] ^= f->type_xor[i];
-
-         f->enabled = run;
-      }
+      panvk_jm_set_job_enabled(f, run);
    }
 }
 #endif /* PAN_ARCH >= 9 */
@@ -1302,7 +1491,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
 #if PAN_ARCH >= 9
    if (util_dynarray_num_elements(&batch->indirect_fixups,
                                   struct panvk_jm_indirect_fixup)) {
-      panvk_jm_resolve_indirect(dev, batch);
+      panvk_jm_resolve_indirect(dev, cmdbuf, batch);
       panvk_pool_flush_maps(&cmdbuf->desc_pool);
    }
 #endif

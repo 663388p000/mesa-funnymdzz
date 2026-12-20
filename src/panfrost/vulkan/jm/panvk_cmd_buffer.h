@@ -48,6 +48,39 @@ enum panvk_jm_indirect_kind {
    PANVK_JM_INDIRECT_DISPATCH,
    PANVK_JM_INDIRECT_DRAW,
    PANVK_JM_INDIRECT_DRAW_INDEXED,
+
+   /* The kinds below are not indirect commands. They live in the same,
+    * ordered list because they are resolved by the very same mechanism: the
+    * CPU looks at memory the GPU may have written (a predicate, a transform
+    * feedback counter) when the batch is submitted and flips job headers
+    * accordingly. Order matters, they are processed as they were recorded. */
+
+   /* A job recorded between vkCmdBegin/EndConditionalRenderingEXT. It runs
+    * as recorded unless the predicate says otherwise. */
+   PANVK_JM_JOB_PREDICATED,
+   /* The transform feedback compute job of a draw. */
+   PANVK_JM_JOB_XFB,
+   /* vkCmdBeginTransformFeedbackEXT / vkCmdEndTransformFeedbackEXT. No job. */
+   PANVK_JM_XFB_BEGIN,
+   PANVK_JM_XFB_END,
+};
+
+/* Where the predicate of vkCmdBeginConditionalRenderingEXT lives. buffer is
+ * NULL for a job that isn't under conditional rendering. */
+struct panvk_jm_cond_ref {
+   struct panvk_buffer *buffer;
+   uint64_t offset;
+   bool inverted;
+};
+
+/* A per-instance vertex attribute descriptor of an indirect draw. The
+ * descriptor offset contains firstInstance * stride, but firstInstance is only
+ * known once the indirect arguments are read back, so it is added then (the
+ * driver set of a draw is private to that draw on this backend). */
+struct panvk_jm_inst_attrib {
+   struct mali_attribute_packed *desc;
+   uint32_t stride;
+   uint32_t base_offset; /* ATTRIBUTE.Offset as recorded (firstInstance == 0) */
 };
 
 /* Valhall (PAN_ARCH >= 9) job-manager hardware has no way to read workgroup
@@ -74,6 +107,9 @@ struct panvk_jm_indirect_fixup {
    uint32_t type_xor[8];    /* flips the header job type NULL <-> real type */
    bool enabled;            /* header currently holds the real type */
 
+   /* Conditional rendering predicate gating this job, if any. */
+   struct panvk_jm_cond_ref cond;
+
    union {
       struct {
          uint32_t local_size[3];
@@ -95,7 +131,26 @@ struct panvk_jm_indirect_fixup {
          uint64_t index_buffer_dev_addr; /* index buffer base address */
          uint32_t *first_vertex_sysval;  /* NULL when the shader doesn't use it */
          uint32_t *base_instance_sysval; /* NULL when the shader doesn't use it */
+         uint32_t inst_attrib_count;
+         struct panvk_jm_inst_attrib inst_attribs[MAX_VS_ATTRIBS];
       } draw;
+
+      /* PANVK_JM_JOB_XFB: the job captures into the bound buffers at the
+       * offsets the queue stores in `cell` (one u32 per buffer, read by the
+       * XFB shader through xfb.offset_ptr) and advances them by `bytes`. */
+      struct {
+         uint32_t *cell;
+         uint32_t bytes[PANVK_MAX_XFB_BUFFERS];
+         uint64_t size[PANVK_MAX_XFB_BUFFERS]; /* size of the bound range */
+      } xfb_draw;
+
+      /* PANVK_JM_XFB_BEGIN / PANVK_JM_XFB_END */
+      struct {
+         struct {
+            struct panvk_buffer *buffer; /* NULL: no counter buffer */
+            uint64_t offset;
+         } counters[PANVK_MAX_XFB_BUFFERS];
+      } xfb_ctl;
    };
 };
 
@@ -147,6 +202,15 @@ struct panvk_cmd_event_op {
    struct panvk_event *event;
 };
 
+/* vkCmdBeginConditionalRenderingEXT state. Same name and meaning as the CSF
+ * one: panvk_vX_cmd_meta.c saves, clears and restores `enabled`/`inherited`
+ * around meta operations, which are not affected by conditional rendering. */
+struct panvk_cond_render_state {
+   bool enabled;
+   bool inherited; /* never set on this backend, see the physical device */
+   struct panvk_jm_cond_ref ref;
+};
+
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -160,10 +224,24 @@ struct panvk_cmd_buffer {
    /* VkCommandBufferBeginInfo::flags of the current recording. */
    VkCommandBufferUsageFlags flags;
 
+   /* Index of the draw being recorded inside a vkCmdDrawMulti*EXT (gl_DrawID).
+    * Outside of the recording state on purpose: it is a hidden argument of
+    * the single-draw entrypoints, not API state. */
+   uint32_t draw_id;
+
+   /* Transform feedback byte offsets, as the queue tracks them while it
+    * resolves the PANVK_JM_XFB_* fixups of this command buffer's batches (a
+    * capture never spans command buffers, but it may span batches). Only
+    * touched at submit time. */
+   struct {
+      uint32_t running[PANVK_MAX_XFB_BUFFERS];
+   } xfb_cpu;
+
    struct {
       struct panvk_cmd_graphics_state gfx;
       struct panvk_cmd_compute_state compute;
       struct panvk_push_constant_state push_constants;
+      struct panvk_cond_render_state cond_render;
    } state;
 };
 
@@ -235,6 +313,24 @@ bool panvk_per_arch(jm_apply_indirect_dispatch)(
    struct panvk_jm_indirect_fixup *fixup, const uint32_t *args);
 bool panvk_per_arch(jm_apply_indirect_draw)(
    struct panvk_jm_indirect_fixup *fixup, const uint32_t *args);
+
+/* VK_EXT_conditional_rendering (jm/panvk_vX_cmd_cond_render.c). */
+
+/* Snapshot of the predicate a job recorded right now has to honour. */
+static inline struct panvk_jm_cond_ref
+panvk_per_arch(jm_cond_render_ref)(const struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->state.cond_render.enabled)
+      return (struct panvk_jm_cond_ref){0};
+
+   return cmdbuf->state.cond_render.ref;
+}
+
+/* Register a (non indirect) job that was just added to the current batch so
+ * that the queue turns it into a NULL job when the predicate says "skip". No-op
+ * when conditional rendering isn't active. */
+void panvk_per_arch(jm_cond_render_track_job)(struct panvk_cmd_buffer *cmdbuf,
+                                              void *job, unsigned real_type);
 #endif
 
 #endif

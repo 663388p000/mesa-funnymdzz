@@ -246,6 +246,10 @@ struct jm_compute_params {
    uint64_t tsd;
    uint32_t fau_count;
    bool allow_merging;
+   /* Added to the attribute fetch index: lets a vertex shader launched as a
+    * compute job start at its first vertex (see
+    * jm_emit_vertex_compute_job()). */
+   uint32_t attribute_offset;
 };
 
 static void
@@ -265,6 +269,7 @@ jm_pack_compute_payload(void *job_cpu, const struct jm_compute_params *p)
       cfg.compute.thread_storage = p->tsd;
       cfg.compute.fau = p->fau;
       cfg.compute.fau_count = p->fau_count;
+      cfg.compute.attribute_offset = p->attribute_offset;
 
       cfg.allow_merging_workgroups = p->allow_merging;
 
@@ -317,6 +322,48 @@ panvk_per_arch(jm_emit_compute_job)(
 
    pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, barrier,
                   suppress_prefetch, local_dep, global_dep, &job, false);
+   return VK_SUCCESS;
+}
+
+/* Run a *vertex* shader as a compute job: one thread per vertex (X) and per
+ * instance (Y), fetching its attributes at vertex id `attribute_offset + x`.
+ * "Compute job also covers vertex and geometry operations" on Valhall, and
+ * this is how Gallium runs its transform feedback shader as well. `spd` is
+ * passed explicitly because a vertex shader variant has several of them (see
+ * panvk_shader_variant::spds). The job's CPU pointer is returned so that the
+ * caller can register fixups for it. */
+VkResult
+panvk_per_arch(jm_emit_vertex_compute_job)(
+   struct panvk_cmd_buffer *cmdbuf, uint64_t spd,
+   const struct pan_compute_dim *dim, uint32_t attribute_offset,
+   uint64_t res_table, uint64_t fau_ptr, uint32_t fau_count, uint64_t tsd,
+   void **job_out)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   assert(batch);
+
+   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+   if (!job.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   util_dynarray_append(&batch->jobs, job.cpu);
+
+   const struct jm_compute_params params = {
+      .local_size = {1, 1, 1},
+      .count = {dim->x, dim->y, dim->z},
+      .res_table = res_table,
+      .spd = spd,
+      .fau = fau_ptr,
+      .tsd = tsd,
+      .fau_count = fau_count,
+      .allow_merging = true,
+      .attribute_offset = attribute_offset,
+   };
+   jm_pack_compute_payload(job.cpu, &params);
+
+   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, false, 0, 0,
+                  &job, false);
+   *job_out = job.cpu;
    return VK_SUCCESS;
 }
 
@@ -492,6 +539,11 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
          false, 0, 0);
       if (result != VK_SUCCESS)
          return;
+
+      /* vkCmdDispatch* is affected by conditional rendering. */
+      panvk_per_arch(jm_cond_render_track_job)(
+         cmdbuf, *util_dynarray_last_ptr(&batch->jobs, void *),
+         MALI_JOB_TYPE_COMPUTE);
    } else {
       /* Record the job as a NULL job with placeholder counts and remember
        * everything needed to finish it when the batch is submitted. */
@@ -516,6 +568,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
          .kind = PANVK_JM_INDIRECT_DISPATCH,
          .buffer = info->indirect.buffer,
          .offset = info->indirect.offset,
+         .cond = panvk_per_arch(jm_cond_render_ref)(cmdbuf),
          .job = job.cpu,
          .dispatch = {
             .local_size = {params.local_size[0], params.local_size[1],

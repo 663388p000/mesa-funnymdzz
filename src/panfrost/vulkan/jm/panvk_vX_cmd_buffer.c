@@ -81,12 +81,17 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
       if (util_dynarray_num_elements(&batch->event_ops,
                                      struct panvk_cmd_event_op) == 0 &&
           util_dynarray_num_elements(&batch->exec_cmdbufs,
-                                     struct panvk_cmd_buffer *) == 0) {
+                                     struct panvk_cmd_buffer *) == 0 &&
+          /* vkCmdBegin/EndTransformFeedbackEXT of a capture that holds no
+           * draw: the counter buffers still have to be updated. */
+          util_dynarray_num_elements(&batch->indirect_fixups,
+                                     struct panvk_jm_indirect_fixup) == 0) {
          /* Content-less batch, let's drop it */
          vk_free(&cmdbuf->vk.pool->alloc, batch);
       } else {
-         /* Batch has no jobs but is needed for synchronization, let's add a
-          * NULL job so the SUBMIT ioctl doesn't choke on it.
+         /* Batch has no jobs but is needed for synchronization (or for the
+          * submit-time fixups it carries), let's add a NULL job so the SUBMIT
+          * ioctl doesn't choke on it.
           */
          struct pan_ptr ptr = panvk_cmd_alloc_desc(cmdbuf, JOB_HEADER);
 
