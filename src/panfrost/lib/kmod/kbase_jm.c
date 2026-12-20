@@ -144,13 +144,13 @@ kbase_jm_get_gpuprops(int fd, size_t *out_size)
 
 int
 kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
-                          struct kbase_jm_job_slot_info *out)
+                         struct kbase_jm_job_slot_info *out)
 {
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
    memset(out, 0, sizeof(*out));
-   
-      /* Fast path: reuse the properties already fetched at device creation.
+
+   /* Fast path: reuse the properties already fetched at device creation.
     * Keep the ioctl fallback for any future KBase backend without a cache.
     */
    if (!kbase_kmod_get_jm_job_slots(dev, &out->slot_count, out->slot_ids,
@@ -159,20 +159,21 @@ kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
       uint8_t *props = kbase_jm_get_gpuprops(dev->fd, &props_size);
       if (!props)
          return -1;
-         
-         uint32_t js_present =
+
+      uint32_t js_present =
          (uint32_t)kbase_jm_gpuprop_get(props, props_size,
                                         KBASE_JM_GPUPROP_RAW_JS_PRESENT, 0);
-                                        
-         for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
+
+      for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
          if (!(js_present & (1u << slot)))
             continue;
-            
-      const uint32_t i = out->slot_count++;
+
+         const uint32_t i = out->slot_count++;
          out->slot_ids[i] = slot;
          out->features[i] = (uint32_t)kbase_jm_gpuprop_get(
             props, props_size, KBASE_JM_GPUPROP_RAW_JS_FEATURES_0 + slot, 0);
       }
+
       free(props);
    }
 
@@ -185,7 +186,7 @@ kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
    mesa_logd("kbase_jm: %u job slot(s)", out->slot_count);
    for (uint32_t i = 0; i < out->slot_count; i++)
       mesa_logd("kbase_jm:   JS%u features=0x%08x%s%s%s%s",
-                 out->slot_ids[i],
+                out->slot_ids[i],
                 out->features[i],
                 (out->features[i] & KBASE_JM_JSn_FEATURE_VERTEX) ? " VERTEX" : "",
                 (out->features[i] & KBASE_JM_JSn_FEATURE_TILER) ? " TILER" : "",
@@ -309,7 +310,7 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
    base_jd_atom atom = {
       .seq_nr = atom_id,
       .jc = desc->jc,
-      .udata = { desc->udata[0], desc->udata[1] },
+      .udata = { .blob = { desc->udata[0], desc->udata[1] } },
       .core_req = kbase_jm_core_req_for_kind(desc->kind),
       .atom_number = atom_id,
       .prio = kbase_jm_base_prio(desc->priority),
@@ -344,7 +345,7 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
 
 int
 kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
-                   struct kbase_jm_event *out_event)
+                    struct kbase_jm_event *out_event)
 {
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
@@ -371,18 +372,19 @@ kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
       errno = EIO;
       return -1;
    }
-   if (out_event) {
-   memset(out_event, 0, sizeof(*out_event));
-   out_event->event_code = event.event_code;
-   out_event->atom_number = event.atom_number;
-   out_event->udata[0] = event.udata.data[0];
-   out_event->udata[1] = event.udata.data[1];
-}
 
-mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
-          "udata=0x%" PRIx64 ",0x%" PRIx64,
-          event.atom_number, event.event_code,
-          event.udata.data[0], event.udata.data[1]);
+   if (out_event) {
+      memset(out_event, 0, sizeof(*out_event));
+      out_event->event_code = event.event_code;
+      out_event->atom_number = event.atom_number;
+      out_event->udata[0] = event.udata.blob[0];
+      out_event->udata[1] = event.udata.blob[1];
+   }
+
+   mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
+             "udata=0x%" PRIx64 ",0x%" PRIx64,
+             event.atom_number, event.event_code,
+             event.udata.blob[0], event.udata.blob[1]);
    return 1;
 }
 
