@@ -3,11 +3,7 @@
 
 libpankmod_lib_files = files(
   'pan_kmod.c',
-  'kbase_handshake.c',
   'kbase_jm.c',
-  'kbase_mem_probe.c',
-  'kbase_mem_probe2.c',
-  'kbase_submit_probe.c',
 )
 
 if panfrost_kmds.contains('panfrost')
