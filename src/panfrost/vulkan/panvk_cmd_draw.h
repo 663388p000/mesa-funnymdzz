@@ -468,7 +468,11 @@ struct panvk_draw_info {
 
    enum mesa_prim prim;
 
-#if PAN_ARCH < 9
+   /* gl_DrawID: index of this draw inside a multi-draw (JM backends only, 0
+    * for a plain single draw). */
+   uint32_t draw_id;
+
+#if PAN_ARCH < 10
    uint32_t layer_id;
 #endif
 };
