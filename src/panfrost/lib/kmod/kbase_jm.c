@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <sched.h>
 
 #include "util/log.h"
 #include "util/macros.h"
@@ -205,7 +206,35 @@ kbase_jm_pick_slot(const struct kbase_jm_job_slot_info *slots,
    return -1;
 }
 
-static uint8_t next_atom_id = 1;
+static uint32_t next_atom_id = 1;
+static volatile int jm_event_lock;
+
+void
+kbase_jm_lock(struct pan_kmod_dev *dev)
+{
+   KBASE_JM_REQUIRE_JM_DEVICE(dev, (void)0);
+   while (__atomic_test_and_set(&jm_event_lock, __ATOMIC_ACQUIRE))
+      sched_yield();
+}
+
+void
+kbase_jm_unlock(struct pan_kmod_dev *dev)
+{
+   (void)dev;
+   __atomic_clear(&jm_event_lock, __ATOMIC_RELEASE);
+}
+
+static uint8_t
+kbase_jm_alloc_atom_id(void)
+{
+   uint32_t id = __atomic_fetch_add(&next_atom_id, 1, __ATOMIC_RELAXED);
+   uint8_t atom_id = (uint8_t)id;
+   if (atom_id == 0) {
+      id = __atomic_fetch_add(&next_atom_id, 1, __ATOMIC_RELAXED);
+      atom_id = (uint8_t)id;
+   }
+   return atom_id;
+}
 
 static base_jd_core_req
 kbase_jm_core_req_for_kind(enum kbase_jm_atom_kind kind)
@@ -275,13 +304,12 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
       return -1;
    }
 
-   uint8_t atom_id = next_atom_id++;
-   if (next_atom_id == 0)
-      next_atom_id = 1;
+   uint8_t atom_id = kbase_jm_alloc_atom_id();
 
    base_jd_atom atom = {
       .seq_nr = atom_id,
       .jc = desc->jc,
+      .udata = { desc->udata[0], desc->udata[1] },
       .core_req = kbase_jm_core_req_for_kind(desc->kind),
       .atom_number = atom_id,
       .prio = kbase_jm_base_prio(desc->priority),
@@ -316,7 +344,7 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
 
 int
 kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
-                    uint8_t *out_atom_number, bool *out_succeeded)
+                   struct kbase_jm_event *out_event)
 {
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
@@ -344,13 +372,17 @@ kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
       return -1;
    }
 
-   if (out_atom_number)
-      *out_atom_number = event.atom_number;
-   if (out_succeeded)
-      *out_succeeded = (event.event_code == BASE_JD_EVENT_DONE);
+   if (out_event) {
+      memset(out_event, 0, sizeof(*out_event));
+      out_event->event_code = event.event_code;
+      out_event->atom_number = event.atom_number;
+      memcpy(out_event->udata, event.udata, sizeof(out_event->udata));
+   }
 
-   mesa_logd("kbase_jm: atom %u completed, event_code=0x%x", event.atom_number,
-             event.event_code);
+   mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
+             "udata=0x%" PRIx64 ",0x%" PRIx64,
+             event.atom_number, event.event_code, event.udata[0],
+             event.udata[1]);
 
    return 1;
 }
