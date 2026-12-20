@@ -89,7 +89,10 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_maintenance8 = PAN_ARCH >= 9,
       .KHR_maintenance9 = PAN_ARCH >= 9,
       .KHR_map_memory2 = PAN_ARCH >= 9,
-      .KHR_multiview = PAN_ARCH >= 10,
+      /* One draw per view on the Job Manager backends (v6/v7/v9, see the layer
+       * loop in jm/panvk_vX_cmd_draw.c), NIR view lowering on v10-v13 and
+       * native support on v14. */
+      .KHR_multiview = true,
       .KHR_pipeline_binary = true,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
@@ -143,8 +146,10 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps =
          device->kmod.dev->props.gpu_can_query_timestamp,
-      /* Only the CSF backend implements CmdBegin/EndConditionalRendering. */
-      .EXT_conditional_rendering = PAN_ARCH >= 10,
+      /* CSF predicates in the command stream. Valhall/JM has no predication,
+       * so the predicate is evaluated on the CPU when the batch is submitted
+       * (see jm/panvk_vX_cmd_cond_render.c). Not implemented on Bifrost/JM. */
+      .EXT_conditional_rendering = PAN_ARCH >= 9,
       .EXT_color_write_enable = true,
       /* The DCD conservative-rasterization mode only exists on v11+ (see
        * the DRAW setup in csf/panvk_vX_cmd_draw.c); on v9/v10 the extension
@@ -204,7 +209,9 @@ panvk_per_arch(get_physical_device_extensions)(
        * residency/eviction control (UMA, no dedicated VRAM), so
        * VkMemoryPriorityAllocateInfoEXT is accepted and ignored. */
       .EXT_memory_priority = true,
-      .EXT_multi_draw = PAN_ARCH < 9,
+      /* Implemented by the JM backends (v6/v7/v9) as a loop of single draws
+       * (the entrypoints live in jm/panvk_vX_cmd_draw.c). */
+      .EXT_multi_draw = PAN_ARCH < 10,
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
@@ -230,11 +237,11 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_swapchain_maintenance1 = true,
 #endif
       .EXT_texel_buffer_alignment = true,
-      /* The software XFB path (XFB vertex-shader variant + one compute
-       * launch per draw) only exists on CSF. On the Job Manager backend the
-       * entrypoints are missing, so advertising it ends in a call through a
-       * NULL function pointer. */
-      .EXT_transform_feedback = PAN_ARCH >= 10,
+      /* Software XFB path: an XFB vertex-shader variant plus one compute
+       * launch per draw. Implemented by csf/panvk_vX_cmd_xfb.c (v10+) and by
+       * jm/panvk_vX_cmd_xfb.c (v9 only: the NO-IDVS vertex variant needs the
+       * Valhall compiler and Bifrost has no compute job that can run it). */
+      .EXT_transform_feedback = PAN_ARCH >= 9,
       .EXT_astc_decode_mode = PAN_ARCH >= 9,
       .EXT_texture_compression_astc_hdr = true,
       .EXT_tooling_info = true,
@@ -331,10 +338,11 @@ panvk_per_arch(get_physical_device_features)(
       .logicOp = true,
       /* Bifrost JM can only run a single indirect draw (drawCount == 1). */
       .multiDrawIndirect = PAN_ARCH >= 9,
-      /* Valhall/JM resolves indirect draws on the CPU at submit time and
-       * can't rebuild the per-instance attribute offsets that depend on
-       * firstInstance, so don't promise it there. */
-      .drawIndirectFirstInstance = PAN_ARCH != 9,
+      /* Valhall/JM resolves indirect draws on the CPU at submit time; the
+       * per-instance attribute descriptors of an indirect draw are patched
+       * with the firstInstance that was read back (see jm_apply_indirect_draw
+       * in jm/panvk_vX_gpu_queue.c). */
+      .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
       /* The hardware has no polygon mode and nothing in the driver lowers
@@ -519,7 +527,7 @@ panvk_per_arch(get_physical_device_features)(
       .maintenance9 = true,
 
       /* VK_EXT_multi_draw */
-      .multiDraw = PAN_ARCH < 9,
+      .multiDraw = PAN_ARCH < 10,
 
       /* VK_EXT_memory_priority */
       .memoryPriority = true,
@@ -609,11 +617,15 @@ panvk_per_arch(get_physical_device_features)(
       .indirectMemoryCopy = PAN_ARCH >= 9,
 
       /* VK_EXT_conditional_rendering */
-      .conditionalRendering = PAN_ARCH >= 10,
+      .conditionalRendering = PAN_ARCH >= 9,
+      /* On the Job Manager the predicate of a draw is resolved when its batch
+       * is submitted; the batches of an executed secondary command buffer are
+       * submitted on their own and have no way to see the primary's
+       * predicate. */
       .inheritedConditionalRendering = PAN_ARCH >= 10,
 
       /* VK_EXT_transform_feedback */
-      .transformFeedback = PAN_ARCH >= 10,
+      .transformFeedback = PAN_ARCH >= 9,
       .geometryStreams = false,
 
       /* VK_EXT_custom_border_color */
@@ -1330,15 +1342,17 @@ panvk_per_arch(get_physical_device_properties)(
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
 
       /* VK_EXT_transform_feedback */
-      .maxTransformFeedbackStreams = PAN_ARCH >= 10 ? 1 : 0,
-      .maxTransformFeedbackBuffers = PAN_ARCH >= 10 ? PANVK_MAX_XFB_BUFFERS : 0,
-      .maxTransformFeedbackBufferSize = PAN_ARCH >= 10 ? UINT32_MAX : 0,
-      .maxTransformFeedbackStreamDataSize = PAN_ARCH >= 10 ? 2048 : 0,
-      .maxTransformFeedbackBufferDataSize = PAN_ARCH >= 10 ? 512 : 0,
-      .maxTransformFeedbackBufferDataStride = PAN_ARCH >= 10 ? 2048 : 0,
+      .maxTransformFeedbackStreams = PAN_ARCH >= 9 ? 1 : 0,
+      .maxTransformFeedbackBuffers = PAN_ARCH >= 9 ? PANVK_MAX_XFB_BUFFERS : 0,
+      .maxTransformFeedbackBufferSize = PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .maxTransformFeedbackStreamDataSize = PAN_ARCH >= 9 ? 2048 : 0,
+      .maxTransformFeedbackBufferDataSize = PAN_ARCH >= 9 ? 512 : 0,
+      .maxTransformFeedbackBufferDataStride = PAN_ARCH >= 9 ? 2048 : 0,
+      /* No VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT on the JM backend. */
       .transformFeedbackQueries = PAN_ARCH >= 10,
-      .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 10,
-      .transformFeedbackRasterizationStreamSelect = PAN_ARCH >= 10,
+      .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 9,
+      .transformFeedbackRasterizationStreamSelect = PAN_ARCH >= 9,
+      /* vkCmdDrawIndirectByteCountEXT is not implemented on the JM backend. */
       .transformFeedbackDraw = PAN_ARCH >= 10,
 
       /* VK_EXT_shader_tile_image */
