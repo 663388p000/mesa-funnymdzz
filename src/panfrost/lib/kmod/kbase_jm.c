@@ -384,7 +384,8 @@ kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
    mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
              "udata=0x%" PRIx64 ",0x%" PRIx64,
              event.atom_number, event.event_code,
-             event.udata.blob[0], event.udata.blob[1]);
+             (uint64_t)event.udata.blob[0],
+             (uint64_t)event.udata.blob[1]);
    return 1;
 }
 
