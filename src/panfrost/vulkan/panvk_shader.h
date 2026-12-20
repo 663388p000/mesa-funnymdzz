@@ -153,6 +153,10 @@ struct panvk_graphics_sysvals {
 #endif
       int32_t first_vertex;
       int32_t base_instance;
+      /* gl_DrawID of the draw being recorded. Only used by the JM backends
+       * (every draw of a multi-draw is its own draw there); CSF has its own
+       * draw index register. */
+      int32_t draw_id;
       uint32_t noperspective_varyings;
    } vs;
 
@@ -169,12 +173,15 @@ struct panvk_graphics_sysvals {
 
    struct panvk_input_attachment_info iam[INPUT_ATTACHMENT_MAP_SIZE];
 
-#if PAN_ARCH < 9
+#if PAN_ARCH < 10
    /* gl_Layer on Bifrost is a bit of hack. We have to issue one draw per
-    * layer, and filter primitives at the VS level.
+    * layer, and filter primitives at the VS level. Valhall/JM (v9) uses the
+    * same one-draw-per-view scheme for multiview.
     */
    int32_t layer_id;
+#endif
 
+#if PAN_ARCH < 9
    struct {
       aligned_u64 sets[PANVK_DESC_TABLE_GFX_COUNT];
    } desc;
