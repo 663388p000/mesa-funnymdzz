@@ -242,15 +242,16 @@ kbase_jm_unlock(struct pan_kmod_dev *dev)
 static uint8_t
 kbase_jm_alloc_atom_id(void)
 {
-   uint32_t id = __atomic_fetch_add(&next_atom_id, 1, __ATOMIC_RELAXED);
-   uint8_t atom_id = (uint8_t)id;
-
-   if (atom_id == 0) {
-      id = __atomic_fetch_add(&next_atom_id, 1, __ATOMIC_RELAXED);
-      atom_id = (uint8_t)id;
+   /* Atom number 0 is reserved as the no-dependency value in pre_dep[].
+    * Keep fetching until a non-zero ID is obtained. The loop also avoids
+    * handing the same post-wrap ID to two concurrent submitters. */
+   for (;;) {
+      const uint32_t id =
+         __atomic_fetch_add(&next_atom_id, 1, __ATOMIC_RELAXED);
+      const uint8_t atom_id = (uint8_t)id;
+      if (atom_id != 0)
+         return atom_id;
    }
-
-   return atom_id;
 }
 
 static base_jd_core_req
@@ -379,7 +380,7 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
    const uint8_t atom_id = kbase_jm_alloc_atom_id();
 
    base_jd_atom atom = {
-      .seq_nr = atom_id,
+      .seq_nr = desc->seq_nr,
       .jc = desc->jc,
       .udata = {
          .blob = {
@@ -391,6 +392,7 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
       .atom_number = atom_id,
       .prio = kbase_jm_base_prio(desc->priority),
       .jobslot = jobslot >= 0 ? (uint8_t)jobslot : 0,
+      .renderpass_id = desc->renderpass_id,
    };
 
    if (jobslot >= 0)
@@ -401,18 +403,11 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
       atom.pre_dep[0].dependency_type = BASE_JD_DEP_TYPE_DATA;
    }
 
-       /*
-    * R54P1's JM ioctl uses bit 3 of stride as the atom-version selector.
-    * kbase_jd_submit accepts (stride & ~8) == 64:
-    *   64 = V2 layout
-    *   72 = V3 layout (base_jd_atom with seq_nr)
-    *
-    * sizeof(base_jd_atom) is 64 bytes, but passing 64 selects the V2 parser.
-    * The kernel then reads seq_nr as jc, jc as udata[0], and nr_extres as
-    * atom_number -- producing atom=0 and udata[0]=job-chain-address.
-    * Keep the V3 payload layout and set the V3 selector bit explicitly.
-     */
-   const uint32_t atom_stride = sizeof(base_jd_atom) | (1u << 3);
+   /* R54P1 kbase_jd_submit() selects the atom ABI from the exact stride:
+    * sizeof(base_jd_atom) is the V3 ABI (64 bytes). There is no version
+    * selector bit in stride; any other value is rejected with -EINVAL.
+    */
+   const uint32_t atom_stride = sizeof(base_jd_atom);
 
    struct kbase_ioctl_job_submit submit = {
       .addr = (uintptr_t)&atom,
