@@ -19,6 +19,12 @@
  * kbase_jm_lock()/unlock() pair therefore covers each complete synchronous
  * submit-and-wait transaction, preventing one queue from consuming another
  * queue's completion event.
+ *
+ * IMPORTANT: the kbase r54p1 JM kernel reports base_jd_event_v2.atom_number
+ * as the index into jctx->atoms[], not the user-supplied atom_number. For
+ * a freshly submitted atom this is frequently 0 even when the user sent
+ * atom_number=1. We therefore identify our own completion events solely
+ * by the udata[0] cookie, never by atom_number.
  */
 
 #include <errno.h>
@@ -34,6 +40,7 @@
 #include "util/log.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#include "util/u_printf.h"
 
 #include "genxml/gen_macros.h"
 
@@ -322,11 +329,12 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       if (ret == 0)
          continue;
 
-      const bool ours =
-         evt.atom_number == (uint8_t)atom_number && evt.udata[0] == cookie;
-      const bool unattributed =
-         evt.atom_number == (uint8_t)atom_number &&
-         evt.udata[0] == 0 && evt.udata[1] == 0;
+      /* r54p1 kbase reports evt.atom_number as jctx->atoms[] index, not as
+       * the atom_number we submitted. Identify our own event by the cookie
+       * we placed in udata[0]; only fall back to "unattributed" when the
+       * kernel zeroed udata. Never trust evt.atom_number. */
+      const bool ours = evt.udata[0] == cookie;
+      const bool unattributed = evt.udata[0] == 0 && evt.udata[1] == 0;
 
       if (verify && !quiet)
          mesa_logw("panvk: kbase event: code=0x%x atom=%u (submitted %d) "
@@ -970,6 +978,9 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          if (!dev->debug.decode_ctx)
             mesa_loge("panvk: re-run with PANVK_DEBUG=sync for a full "
                       "job-chain dump of this failure");
+         /* VTC (or compute) part failed -- mark issued so a retry does not
+          * re-run the already-executed VTC. */
+         batch->issued = true;
          return false;
       }
    }
@@ -1003,6 +1014,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          if (!dev->debug.decode_ctx)
             mesa_loge("panvk: re-run with PANVK_DEBUG=sync for a full "
                       "job-chain dump of this failure");
+         /* VTC already ran; do not re-run it on retry. */
+         batch->issued = true;
          return false;
       }
    }
@@ -1025,17 +1038,28 @@ panvk_queue_wait_events(struct panvk_gpu_queue *queue,
                         struct panvk_batch *batch)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const int64_t timeout_ns = 10ll * 1000000000ll; /* 10 seconds */
 
    util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
       if (op->type != PANVK_EVENT_OP_WAIT)
          continue;
 
+      const int64_t deadline_ns = os_time_get_nano() + timeout_ns;
+
       /* Spin briefly (the event is usually set by a previous batch or another
        * thread a few microseconds from now), then back off so a long wait
-       * doesn't peg a CPU core. */
+       * doesn't peg a CPU core. A hard timeout prevents an infinite hang if
+       * the event is never set. */
       for (unsigned spins = 0; !panvk_event_is_set(op->event); spins++) {
          if (vk_device_is_lost(&dev->vk))
             return VK_ERROR_DEVICE_LOST;
+
+         if (os_time_get_nano() >= deadline_ns) {
+            mesa_loge("panvk: timed out waiting for event after %lld ms",
+                      (long long)(timeout_ns / 1000000));
+            return vk_queue_set_lost(&queue->vk,
+                                     "timed out waiting for event");
+         }
 
          if (spins < 1000)
             thrd_yield();
@@ -1064,6 +1088,7 @@ panvk_queue_signal_events(struct panvk_gpu_queue *queue,
          break;
       default:
          UNREACHABLE("bad panvk_cmd_event_op type\n");
+         return VK_ERROR_UNKNOWN;
       }
    }
 
