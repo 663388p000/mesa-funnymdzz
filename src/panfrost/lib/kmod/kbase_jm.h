@@ -62,38 +62,22 @@ enum kbase_jm_atom_priority {
 };
 
 struct kbase_jm_atom_desc {
-   uint64_t seq_nr; /* V3 logical grouping; independent of atom_number. */
    uint64_t jc;
-   uint64_t udata[2];
    enum kbase_jm_atom_kind kind;
    enum kbase_jm_atom_priority priority;
    int jobslot;
    uint8_t depends_on_atom;
-   uint8_t renderpass_id; /* Used with START/END_RENDERPASS core_req flags. */
 };
 
 int kbase_jm_atom_submit(struct pan_kmod_dev *dev,
                           const struct kbase_jm_atom_desc *desc);
 
 /* Blocks (up to timeout_ns, or forever if negative) until at least one JM
- * completion event is available, then reads and returns the full event.
- * Returns 1 when an event was consumed, 0 on timeout, or -1 (errno set) on
- * error / non-JM device. */
-struct kbase_jm_event {
-   uint32_t event_code;
-   uint8_t atom_number;
-   uint8_t padding[3];
-   uint64_t udata[2];
-};
-
-/* Serialize a complete submit -> wait transaction. The JM event stream is
- * per-context, not per-queue; callers must hold this lock from before submit
- * until their matching completion has been consumed. */
-void kbase_jm_lock(struct pan_kmod_dev *dev);
-void kbase_jm_unlock(struct pan_kmod_dev *dev);
-
+ * completion event is available, then reads and reports it. Returns 1 and
+ * fills out_atom_number / out_succeeded when an event was consumed, 0 on
+ * timeout, -1 (errno set) on error / non-JM device. */
 int kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
-                        struct kbase_jm_event *out_event);
+                         uint8_t *out_atom_number, bool *out_succeeded);
 
 enum kbase_jm_soft_event_status {
    KBASE_JM_SOFT_EVENT_RESET = 0,
