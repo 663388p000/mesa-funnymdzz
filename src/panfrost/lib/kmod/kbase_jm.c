@@ -267,6 +267,7 @@ kbase_jm_core_req_for_kind(enum kbase_jm_atom_kind kind)
    }
 
    UNREACHABLE("invalid kbase_jm_atom_kind");
+   return 0;
 }
 
 static uint32_t
@@ -282,6 +283,7 @@ kbase_jm_required_js_features(enum kbase_jm_atom_kind kind)
    }
 
    UNREACHABLE("invalid kbase_jm_atom_kind");
+   return 0;
 }
 
 static base_jd_prio
@@ -295,6 +297,7 @@ kbase_jm_base_prio(enum kbase_jm_atom_priority prio)
    }
 
    UNREACHABLE("invalid kbase_jm_atom_priority");
+   return BASE_JD_PRIO_MEDIUM;
 }
 
 int
