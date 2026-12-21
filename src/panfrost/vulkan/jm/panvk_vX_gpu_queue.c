@@ -322,8 +322,11 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       if (ret == 0)
          continue;
 
-      const bool ours = evt.udata[0] == cookie;
-      const bool unattributed = evt.udata[0] == 0 && evt.udata[1] == 0;
+       const bool ours =
+         evt.atom_number == (uint8_t)atom_number && evt.udata[0] == cookie;
+      const bool unattributed =
+         evt.atom_number == (uint8_t)atom_number &&
+         evt.udata[0] == 0 && evt.udata[1] == 0;
 
       if (verify && !quiet)
          mesa_logw("panvk: kbase event: code=0x%x atom=%u (submitted %d) "
@@ -333,8 +336,11 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
                    ours ? "ours" : unattributed ? "unattributed" : "foreign");
 
       if (!ours && !unattributed) {
-         mesa_logw("panvk: ignoring foreign kbase event (atom=%u, "
-                   "udata=0x%" PRIx64 ")", evt.atom_number, evt.udata[0]);
+         mesa_logw("panvk: ignoring foreign kbase event "
+                   "(code=0x%x atom=%u expected=%d "
+                   "udata=0x%" PRIx64 ",0x%" PRIx64 ")",
+                   evt.event_code, evt.atom_number, atom_number,
+                   evt.udata[0], evt.udata[1]);
          continue;
       }
 
