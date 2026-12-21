@@ -7,7 +7,6 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <limits.h>
 #include <stddef.h>
 #include <inttypes.h>
 #include <poll.h>
@@ -15,7 +14,6 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#include <sched.h>
 
 #include "util/log.h"
 #include "util/macros.h"
@@ -29,12 +27,8 @@
 #include "kbase_jm.h"
 
 #include "pan_kmod.h"
-
-/*
- * R54P1 / JM uAPI 11.46 ABI checks.
- *
- * Atom submission uses base_jd_atom (V3) exclusively.
- * R54P1 completion events still use base_jd_event_v2.
+/* KBase r54p1 / JM uAPI 11.46 ABI checks. The kernel accepts both atom v2
+ * (56 bytes) and v3/base_jd_atom (64 bytes); this backend submits v3.
  */
 _Static_assert(sizeof(struct kbase_ioctl_version_check) == 4,
                "KBase version-check ABI mismatch");
@@ -46,23 +40,12 @@ _Static_assert(sizeof(struct kbase_ioctl_mem_jit_init) == 24,
                "KBase JIT_INIT ABI mismatch");
 _Static_assert(sizeof(struct kbase_ioctl_soft_event_update) == 16,
                "KBase soft-event ioctl ABI mismatch");
+_Static_assert(sizeof(struct base_jd_atom_v2) == 56,
+               "KBase JM atom v2 ABI mismatch");
 _Static_assert(sizeof(base_jd_atom) == 64,
-               "KBase JM V3 atom ABI mismatch");
-_Static_assert(offsetof(base_jd_atom, seq_nr) == 0,
-               "KBase JM V3 seq_nr offset mismatch");
-_Static_assert(offsetof(base_jd_atom, jc) == 8,
-               "KBase JM V3 jc offset mismatch");
-_Static_assert(offsetof(base_jd_atom, udata) == 16,
-               "KBase JM V3 udata offset mismatch");
-_Static_assert(offsetof(base_jd_atom, atom_number) == 48,
-               "KBase JM V3 atom_number offset mismatch");
-_Static_assert(offsetof(base_jd_atom, core_req) == 52,
-               "KBase JM V3 core_req offset mismatch");
-_Static_assert(offsetof(base_jd_atom, renderpass_id) == 56,
-               "KBase JM V3 renderpass_id offset mismatch");
+               "KBase JM atom v3 ABI mismatch");
 _Static_assert(sizeof(struct base_jd_event_v2) == 24,
                "KBase JM event ABI mismatch");
-
 extern const struct pan_kmod_ops kbase_kmod_ops;
 
 enum kbase_gfx_dev_kind
@@ -86,7 +69,7 @@ kbase_gfx_dev_kind(const struct pan_kmod_dev *dev)
          mesa_loge("kbase_jm: refusing to run a JM-only operation on a "    \
                    "non-JM (CSF or unrecognised) device");                 \
          errno = ENOTSUP;                                                   \
-         return (ret_on_fail);                                              \
+         return (ret_on_fail);                                             \
       }                                                                     \
    } while (0)
 
@@ -132,9 +115,8 @@ kbase_jm_get_gpuprops(int fd, size_t *out_size)
    }
 
    size_t size = (size_t)ret;
-   if (size == 0 || size > UINT32_MAX) {
-      mesa_loge("kbase_jm: invalid GPU properties size %zu", size);
-      errno = EOVERFLOW;
+   if (size == 0) {
+      mesa_loge("kbase_jm: KBASE_IOCTL_GET_GPUPROPS returned zero size");
       return NULL;
    }
 
@@ -161,42 +143,35 @@ kbase_jm_get_gpuprops(int fd, size_t *out_size)
 
 int
 kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
-                         struct kbase_jm_job_slot_info *out)
+                          struct kbase_jm_job_slot_info *out)
 {
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
-   if (!out) {
-      errno = EINVAL;
-      return -1;
-   }
-
    memset(out, 0, sizeof(*out));
-
-   /*
-    * Reuse job-slot properties fetched during device creation.
-    * Fall back to KBASE_IOCTL_GET_GPUPROPS if no cached properties exist.
+   
+      /* Fast path: reuse the properties already fetched at device creation.
+    * Keep the ioctl fallback for any future KBase backend without a cache.
     */
    if (!kbase_kmod_get_jm_job_slots(dev, &out->slot_count, out->slot_ids,
-                                    out->features)) {
+                                   out->features)) {
       size_t props_size = 0;
       uint8_t *props = kbase_jm_get_gpuprops(dev->fd, &props_size);
       if (!props)
          return -1;
-
-      uint32_t js_present =
+         
+         uint32_t js_present =
          (uint32_t)kbase_jm_gpuprop_get(props, props_size,
                                         KBASE_JM_GPUPROP_RAW_JS_PRESENT, 0);
-
-      for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
+                                        
+         for (uint32_t slot = 0; slot < KBASE_JM_MAX_JOB_SLOTS; slot++) {
          if (!(js_present & (1u << slot)))
             continue;
-
-         const uint32_t i = out->slot_count++;
+            
+      const uint32_t i = out->slot_count++;
          out->slot_ids[i] = slot;
          out->features[i] = (uint32_t)kbase_jm_gpuprop_get(
             props, props_size, KBASE_JM_GPUPROP_RAW_JS_FEATURES_0 + slot, 0);
       }
-
       free(props);
    }
 
@@ -207,10 +182,9 @@ kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
    }
 
    mesa_logd("kbase_jm: %u job slot(s)", out->slot_count);
-
    for (uint32_t i = 0; i < out->slot_count; i++)
       mesa_logd("kbase_jm:   JS%u features=0x%08x%s%s%s%s",
-                out->slot_ids[i],
+                 out->slot_ids[i],
                 out->features[i],
                 (out->features[i] & KBASE_JM_JSn_FEATURE_VERTEX) ? " VERTEX" : "",
                 (out->features[i] & KBASE_JM_JSn_FEATURE_TILER) ? " TILER" : "",
@@ -220,39 +194,18 @@ kbase_jm_query_job_slots(struct pan_kmod_dev *dev,
    return 0;
 }
 
-static uint32_t next_atom_id = 1;
-static volatile int jm_event_lock;
-
-void
-kbase_jm_lock(struct pan_kmod_dev *dev)
+static int
+kbase_jm_pick_slot(const struct kbase_jm_job_slot_info *slots,
+                   uint32_t required)
 {
-   KBASE_JM_REQUIRE_JM_DEVICE(dev, (void)0);
-
-   while (__atomic_test_and_set(&jm_event_lock, __ATOMIC_ACQUIRE))
-      sched_yield();
-}
-
-void
-kbase_jm_unlock(struct pan_kmod_dev *dev)
-{
-   (void)dev;
-   __atomic_clear(&jm_event_lock, __ATOMIC_RELEASE);
-}
-
-static uint8_t
-kbase_jm_alloc_atom_id(void)
-{
-   /* Atom number 0 is reserved as the no-dependency value in pre_dep[].
-    * Keep fetching until a non-zero ID is obtained. The loop also avoids
-    * handing the same post-wrap ID to two concurrent submitters. */
-   for (;;) {
-      const uint32_t id =
-         __atomic_fetch_add(&next_atom_id, 1, __ATOMIC_RELAXED);
-      const uint8_t atom_id = (uint8_t)id;
-      if (atom_id != 0)
-         return atom_id;
+   for (uint32_t i = 0; i < slots->slot_count; i++) {
+      if ((slots->features[i] & required) == required)
+         return (int)slots->slot_ids[i];
    }
+   return -1;
 }
+
+static uint8_t next_atom_id = 1;
 
 static base_jd_core_req
 kbase_jm_core_req_for_kind(enum kbase_jm_atom_kind kind)
@@ -265,9 +218,7 @@ kbase_jm_core_req_for_kind(enum kbase_jm_atom_kind kind)
    case KBASE_JM_ATOM_COMPUTE:
       return BASE_JD_REQ_CS | BASE_JD_REQ_ONLY_COMPUTE;
    }
-
    UNREACHABLE("invalid kbase_jm_atom_kind");
-   return 0;
 }
 
 static uint32_t
@@ -281,9 +232,7 @@ kbase_jm_required_js_features(enum kbase_jm_atom_kind kind)
    case KBASE_JM_ATOM_COMPUTE:
       return KBASE_JM_JSn_FEATURE_COMPUTE;
    }
-
    UNREACHABLE("invalid kbase_jm_atom_kind");
-   return 0;
 }
 
 static base_jd_prio
@@ -295,9 +244,7 @@ kbase_jm_base_prio(enum kbase_jm_atom_priority prio)
    case KBASE_JM_PRIO_MEDIUM:   return BASE_JD_PRIO_MEDIUM;
    case KBASE_JM_PRIO_LOW:      return BASE_JD_PRIO_LOW;
    }
-
    UNREACHABLE("invalid kbase_jm_atom_priority");
-   return BASE_JD_PRIO_MEDIUM;
 }
 
 int
@@ -306,122 +253,53 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
 {
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
-   if (!desc || !desc->jc || desc->jobslot < -1) {
-      mesa_loge("kbase_jm: invalid atom descriptor");
-      errno = EINVAL;
-      return -1;
-   }
-
-   switch (desc->kind) {
-   case KBASE_JM_ATOM_VERTEX_TILER:
-   case KBASE_JM_ATOM_FRAGMENT:
-   case KBASE_JM_ATOM_COMPUTE:
-      break;
-   default:
-      mesa_loge("kbase_jm: invalid atom kind %d", desc->kind);
-      errno = EINVAL;
-      return -1;
-   }
-
-   switch (desc->priority) {
-   case KBASE_JM_PRIO_REALTIME:
-   case KBASE_JM_PRIO_HIGH:
-   case KBASE_JM_PRIO_MEDIUM:
-   case KBASE_JM_PRIO_LOW:
-      break;
-   default:
-      mesa_loge("kbase_jm: invalid atom priority %d", desc->priority);
-      errno = EINVAL;
-      return -1;
-   }
-
-   /*
-    * jobslot == -1 leaves slot selection to the KBase scheduler.
-    * Query and validate slot capabilities only for an explicitly pinned slot.
-    */
    int jobslot = desc->jobslot;
-
-   if (jobslot >= 0) {
-      if (jobslot >= KBASE_JM_MAX_JOB_SLOTS) {
-         mesa_loge("kbase_jm: invalid job slot %d", jobslot);
-         errno = EINVAL;
-         return -1;
-      }
-
+   if (jobslot < 0) {
       struct kbase_jm_job_slot_info slots;
       if (kbase_jm_query_job_slots(dev, &slots))
          return -1;
 
-      const uint32_t required_features =
-         kbase_jm_required_js_features(desc->kind);
-      bool found = false;
-
-      for (uint32_t i = 0; i < slots.slot_count; i++) {
-         if (slots.slot_ids[i] != (uint8_t)jobslot)
-            continue;
-
-         found = true;
-
-         if ((slots.features[i] & required_features) != required_features) {
-            mesa_loge("kbase_jm: job slot %d lacks features 0x%x required "
-                      "by atom kind %d",
-                      jobslot, required_features, desc->kind);
-            errno = ENOTSUP;
-            return -1;
-         }
-
-         break;
-      }
-
-      if (!found) {
-         mesa_loge("kbase_jm: job slot %d is not present", jobslot);
-         errno = EINVAL;
+      jobslot =
+         kbase_jm_pick_slot(&slots, kbase_jm_required_js_features(desc->kind));
+      if (jobslot < 0) {
+         mesa_loge("kbase_jm: no job slot advertises the JS_FEATURES this "
+                   "atom kind (%d) requires", desc->kind);
+         errno = ENOTSUP;
          return -1;
       }
    }
 
-   const uint8_t atom_id = kbase_jm_alloc_atom_id();
+   if (jobslot >= KBASE_JM_MAX_JOB_SLOTS) {
+      mesa_loge("kbase_jm: invalid job slot %d", jobslot);
+      errno = EINVAL;
+      return -1;
+   }
+
+   uint8_t atom_id = next_atom_id++;
+   if (next_atom_id == 0)
+      next_atom_id = 1;
 
    base_jd_atom atom = {
-      .seq_nr = desc->seq_nr,
+      .seq_nr = atom_id,
       .jc = desc->jc,
-      .udata = {
-         .blob = {
-            desc->udata[0],
-            desc->udata[1],
-         },
-      },
       .core_req = kbase_jm_core_req_for_kind(desc->kind),
       .atom_number = atom_id,
       .prio = kbase_jm_base_prio(desc->priority),
-      .jobslot = jobslot >= 0 ? (uint8_t)jobslot : 0,
-      .renderpass_id = desc->renderpass_id,
+      .jobslot = (uint8_t)jobslot,
    };
 
-   if (jobslot >= 0)
-      atom.core_req |= BASE_JD_REQ_JOB_SLOT;
+   atom.core_req |= BASE_JD_REQ_JOB_SLOT;
 
    if (desc->depends_on_atom != 0) {
       atom.pre_dep[0].atom_id = desc->depends_on_atom;
       atom.pre_dep[0].dependency_type = BASE_JD_DEP_TYPE_DATA;
    }
 
-   /* R54P1 kbase_jd_submit() selects the atom ABI from the exact stride:
-    * sizeof(base_jd_atom) is the V3 ABI (64 bytes). There is no version
-    * selector bit in stride; any other value is rejected with -EINVAL.
-    */
-   const uint32_t atom_stride = sizeof(base_jd_atom);
-
    struct kbase_ioctl_job_submit submit = {
       .addr = (uintptr_t)&atom,
       .nr_atoms = 1,
-      .stride = atom_stride,
+      .stride = sizeof(atom),
    };
-
-   mesa_logd("kbase_jm: V3 submit sizeof=%zu stride=%u seq=%" PRIu64
-             " atom=%u jc=0x%" PRIx64,
-             sizeof(atom), atom_stride, (uint64_t)atom.seq_nr,
-             atom.atom_number, (uint64_t)atom.jc);
 
    if (ioctl(dev->fd, KBASE_IOCTL_JOB_SUBMIT, &submit)) {
       mesa_loge("kbase_jm: KBASE_IOCTL_JOB_SUBMIT failed: %s",
@@ -429,9 +307,8 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
       return -1;
    }
 
-   mesa_logd("kbase_jm: submitted V3 atom %u (kind=%d, prio=%d, slot=%d, "
-             "dep=%u)",
-             atom_id, desc->kind, desc->priority, jobslot,
+   mesa_logd("kbase_jm: submitted atom %u (kind=%d, prio=%d, slot=%d, "
+             "dep=%u)", atom_id, desc->kind, desc->priority, jobslot,
              desc->depends_on_atom);
 
    return atom_id;
@@ -439,79 +316,41 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
 
 int
 kbase_jm_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns,
-                    struct kbase_jm_event *out_event)
+                    uint8_t *out_atom_number, bool *out_succeeded)
 {
    KBASE_JM_REQUIRE_JM_DEVICE(dev, -1);
 
-   struct pollfd pfd = {
-      .fd = dev->fd,
-      .events = POLLIN,
-   };
+   struct pollfd pfd = { .fd = dev->fd, .events = POLLIN };
+   int timeout_ms = timeout_ns < 0 ? -1 : (int)(timeout_ns / 1000000);
 
-   int timeout_ms = -1;
-
-   if (timeout_ns >= 0) {
-      uint64_t timeout_ms_ceil =
-         ((uint64_t)timeout_ns + 999999ull) / 1000000ull;
-
-      timeout_ms = timeout_ms_ceil > INT_MAX
-                      ? INT_MAX
-                      : (int)timeout_ms_ceil;
-   }
-
-   int pret;
-
-   do {
-      pret = poll(&pfd, 1, timeout_ms);
-   } while (pret < 0 && errno == EINTR);
-
+   int pret = poll(&pfd, 1, timeout_ms);
    if (pret < 0) {
       mesa_loge("kbase_jm: poll() failed: %s", strerror(errno));
       return -1;
    }
-
    if (pret == 0)
       return 0;
 
-   if (!(pfd.revents & POLLIN)) {
-      mesa_loge("kbase_jm: poll() returned unexpected revents 0x%x",
-                pfd.revents);
-      errno = (pfd.revents & POLLNVAL) ? EBADF : EIO;
-      return -1;
-   }
-
    struct base_jd_event_v2 event;
-   ssize_t n;
-
-   do {
-      n = read(dev->fd, &event, sizeof(event));
-   } while (n < 0 && errno == EINTR);
-
+   ssize_t n = read(dev->fd, &event, sizeof(event));
    if (n < 0) {
       mesa_loge("kbase_jm: read() of JM event failed: %s", strerror(errno));
       return -1;
    }
-
    if (n != sizeof(event)) {
-      mesa_loge("kbase_jm: short read of JM event (%zd of %zu bytes)",
-                n, sizeof(event));
+      mesa_loge("kbase_jm: short read of JM event (%zd of %zu bytes)", n,
+                sizeof(event));
       errno = EIO;
       return -1;
    }
 
-   if (out_event) {
-      memset(out_event, 0, sizeof(*out_event));
-      out_event->event_code = event.event_code;
-      out_event->atom_number = event.atom_number;
-      out_event->udata[0] = event.udata.blob[0];
-      out_event->udata[1] = event.udata.blob[1];
-   }
+   if (out_atom_number)
+      *out_atom_number = event.atom_number;
+   if (out_succeeded)
+      *out_succeeded = (event.event_code == BASE_JD_EVENT_DONE);
 
-   mesa_logd("kbase_jm: atom %u completed, event_code=0x%x, "
-             "udata=0x%" PRIx64 ",0x%" PRIx64,
-             event.atom_number, event.event_code,
-             (uint64_t)event.udata.blob[0],
-             (uint64_t)event.udata.blob[1]);
+   mesa_logd("kbase_jm: atom %u completed, event_code=0x%x", event.atom_number,
+             event.event_code);
 
    return 1;
 }
@@ -525,13 +364,6 @@ kbase_jm_soft_event_update(struct pan_kmod_dev *dev, uint64_t event_gpu_va,
    if (event_gpu_va & 0x7) {
       mesa_loge("kbase_jm: soft-event address 0x%" PRIx64 " is not aligned",
                 event_gpu_va);
-      errno = EINVAL;
-      return -1;
-   }
-
-   if (status != KBASE_JM_SOFT_EVENT_SET &&
-       status != KBASE_JM_SOFT_EVENT_RESET) {
-      mesa_loge("kbase_jm: invalid soft-event status %d", status);
       errno = EINVAL;
       return -1;
    }
