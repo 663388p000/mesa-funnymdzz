@@ -401,11 +401,18 @@ kbase_jm_atom_submit(struct pan_kmod_dev *dev,
       atom.pre_dep[0].dependency_type = BASE_JD_DEP_TYPE_DATA;
    }
 
-   /*
-    * R54P1 V3 submission:
-    * stride is exactly sizeof(base_jd_atom).
-    */
-   const uint32_t atom_stride = sizeof(base_jd_atom);
+       /*
+    * R54P1's JM ioctl uses bit 3 of stride as the atom-version selector.
+    * kbase_jd_submit accepts (stride & ~8) == 64:
+    *   64 = V2 layout
+    *   72 = V3 layout (base_jd_atom with seq_nr)
+    *
+    * sizeof(base_jd_atom) is 64 bytes, but passing 64 selects the V2 parser.
+    * The kernel then reads seq_nr as jc, jc as udata[0], and nr_extres as
+    * atom_number -- producing atom=0 and udata[0]=job-chain-address.
+    * Keep the V3 payload layout and set the V3 selector bit explicitly.
+     */
+   const uint32_t atom_stride = sizeof(base_jd_atom) | (1u << 3);
 
    struct kbase_ioctl_job_submit submit = {
       .addr = (uintptr_t)&atom,
