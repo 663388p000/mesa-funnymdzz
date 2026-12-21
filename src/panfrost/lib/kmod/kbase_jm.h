@@ -62,12 +62,14 @@ enum kbase_jm_atom_priority {
 };
 
 struct kbase_jm_atom_desc {
+   uint64_t seq_nr; /* V3 logical grouping; independent of atom_number. */
    uint64_t jc;
    uint64_t udata[2];
    enum kbase_jm_atom_kind kind;
    enum kbase_jm_atom_priority priority;
    int jobslot;
    uint8_t depends_on_atom;
+   uint8_t renderpass_id; /* Used with START/END_RENDERPASS core_req flags. */
 };
 
 int kbase_jm_atom_submit(struct pan_kmod_dev *dev,
