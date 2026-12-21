@@ -59,8 +59,6 @@
 
 #define PANVK_KBASE_IOCTL_TYPE 0x80
 
-#define PANVK_KBASE_IOCTL_TYPE 0x80
-
 /* Kbase JM atom kind and ABI core_req mapping live in kbase_jm.c. */
 
 #define PANVK_KBASE_JD_EVENT_DONE 0x01
@@ -69,12 +67,6 @@ enum panvk_kbase_atom_kind {
    PANVK_KBASE_ATOM_VERTEX_TILER,
    PANVK_KBASE_ATOM_FRAGMENT,
    PANVK_KBASE_ATOM_COMPUTE,
-};
-
-/* KBase JM V3 is the only atom layout used by this backend. The Kmod layer
- * owns the exact base_jd_atom ABI and the JOB_SUBMIT ioctl. */
-enum panvk_kbase_atom_layout {
-   PANVK_KBASE_ATOM_LAYOUT_V3 = 1,
 };
 
 /* kbase echoes udata in the completion event. */
@@ -228,30 +220,37 @@ panvk_kbase_exception_name(uint32_t code)
    }
 }
 
+/* seq_nr identifies a logical group of KBase atoms. A batch shares one
+ * sequence number between its vertex/tiler and fragment atoms; atom_number
+ * remains a separate 8-bit KBase JM allocation. */
+static uint64_t
+panvk_kbase_next_seq_nr(void)
+{
+   static uint64_t next_seq_nr;
+   return __atomic_add_fetch(&next_seq_nr, 1, __ATOMIC_RELAXED);
+}
+
 /* Submit a single job chain as one kbase JM atom and block until it has
  * completed or the wait times out. Called once per batch per atom kind
  * (vertex/tiler, then fragment), always waiting out the previous atom
- * fully before the next is even constructed -- see the correction note
- * inside this function for why that, not a pre_dep, is what actually
- * orders a batch's fragment atom after its vertex/tiler atom.
+ * fully before the next is even constructed. That host-side ordering makes
+ * a pre_dep unnecessary for the synchronous PanVK submit path.
  *
- * See the big comment on panvk_gpu_queue::jm_last_atom for why this is
- * synchronous instead of returning a fence-like object: completion is
+ * This is synchronous instead of returning a fence-like object: completion is
  * consumed through the shared Kmod JM event API while holding its
  * context-wide submit/wait lock.
  */
 static bool
 panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
                            const struct panvk_kbase_inval *inval,
-                           enum panvk_kbase_atom_kind kind,
-                           enum panvk_kbase_atom_layout layout, uint64_t jc,
-                           bool force_verify, bool quiet, int64_t timeout_ns,
-                           bool *status_ok)
+                           enum panvk_kbase_atom_kind kind, uint64_t seq_nr,
+                           uint64_t jc, bool force_verify, bool quiet,
+                           int64_t timeout_ns, bool *status_ok)
 {
-   (void)layout;
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    struct pan_kmod_dev *kdev = dev->kmod.dev;
    struct kbase_jm_atom_desc desc = {
+      .seq_nr = seq_nr,
       .jc = jc,
       .udata = { 0, jc },
       .kind = kind == PANVK_KBASE_ATOM_FRAGMENT
@@ -262,6 +261,8 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       .priority = KBASE_JM_PRIO_MEDIUM,
       .jobslot = -1,
       .depends_on_atom = 0,
+      /* No START_RENDERPASS/END_RENDERPASS core_req bits are emitted yet. */
+      .renderpass_id = 0,
    };
 
    if (status_ok)
@@ -287,9 +288,8 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       mesa_loge("panvk: Kmod kbase_jm_atom_submit failed: %s", strerror(errno));
       PANVK_JM_RETURN(false);
    }
-   queue->jm_last_atom = (uint8_t)atom_number;
 
-      int64_t deadline_ns =
+   int64_t deadline_ns =
       os_time_get_nano() +
       (timeout_ns > 0 ? timeout_ns : panvk_kbase_atom_timeout_ns());
    const bool verify = force_verify || panvk_kbase_verify_enabled();
@@ -322,7 +322,7 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       if (ret == 0)
          continue;
 
-       const bool ours =
+      const bool ours =
          evt.atom_number == (uint8_t)atom_number && evt.udata[0] == cookie;
       const bool unattributed =
          evt.atom_number == (uint8_t)atom_number &&
@@ -415,8 +415,7 @@ panvk_kbase_log_ddk_version(int fd)
 }
 
 static bool
-panvk_kbase_null_job_probe(struct panvk_gpu_queue *queue,
-                           enum panvk_kbase_atom_layout layout, bool cached,
+panvk_kbase_null_job_probe(struct panvk_gpu_queue *queue, bool cached,
                            bool quiet, const char *what)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
@@ -447,10 +446,10 @@ panvk_kbase_null_job_probe(struct panvk_gpu_queue *queue,
 
    const struct panvk_kbase_inval inval = {.bo = cached ? bo : NULL};
    bool status_ok = false;
-   bool ok = panvk_queue_jm_submit_atom(queue, &inval,
-                                        PANVK_KBASE_ATOM_VERTEX_TILER, layout,
-                                        bo->addr.dev, true, quiet,
-                                        2000000000ll, &status_ok);
+   bool ok = panvk_queue_jm_submit_atom(
+      queue, &inval, PANVK_KBASE_ATOM_VERTEX_TILER,
+      panvk_kbase_next_seq_nr(), bo->addr.dev, true, quiet, 2000000000ll,
+      &status_ok);
 
    if (!quiet)
       mesa_logw("panvk: kbase self-test (%s): atom %s, job header status %s",
@@ -461,19 +460,11 @@ panvk_kbase_null_job_probe(struct panvk_gpu_queue *queue,
    return ok && status_ok;
 }
 
-static enum panvk_kbase_atom_layout
-panvk_kbase_atom_layout_get(struct panvk_gpu_queue *queue)
-{
-   (void)queue;
-   return PANVK_KBASE_ATOM_LAYOUT_V3;
-}
-
 static bool
 panvk_kbase_selftest_run(struct panvk_gpu_queue *queue, bool cached,
                          const char *what)
 {
-   return panvk_kbase_null_job_probe(queue, panvk_kbase_atom_layout_get(queue),
-                                     cached, false, what);
+   return panvk_kbase_null_job_probe(queue, cached, false, what);
 }
 
 static void
@@ -925,13 +916,15 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * make sure things are GPU-visible. */
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
+   /* VTC and fragment chains in one PanVK batch are one logical KBase group. */
+   const uint64_t seq_nr = panvk_kbase_next_seq_nr();
+
    if (batch->vtc_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
       bool ok = panvk_queue_jm_submit_atom(
          queue, &inval, batch->vtc_is_compute ? PANVK_KBASE_ATOM_COMPUTE
          : PANVK_KBASE_ATOM_VERTEX_TILER,
-         panvk_kbase_atom_layout_get(queue), batch->vtc_jc.first_job, false,
-         false, 0, NULL);
+         seq_nr, batch->vtc_jc.first_job, false, false, 0, NULL);
 
       /* Decode/abort-on-fault must NOT be skipped just because this atom
        * already failed -- that's exactly the case where the dump is
@@ -984,9 +977,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
    if (batch->frag_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
       bool ok = panvk_queue_jm_submit_atom(
-         queue, &inval, PANVK_KBASE_ATOM_FRAGMENT,
-         panvk_kbase_atom_layout_get(queue), batch->frag_jc.first_job, false,
-         false, 0, NULL);
+         queue, &inval, PANVK_KBASE_ATOM_FRAGMENT, seq_nr,
+         batch->frag_jc.first_job, false, false, 0, NULL);
 
       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC) || !ok) {
          panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
