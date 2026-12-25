@@ -1143,11 +1143,28 @@ get_device_sync_types_kbase(struct panvk_physical_device *device,
 float
 panvk_get_gpu_system_timestamp_period(const struct panvk_physical_device *device)
 {
-   if (!device->kmod.dev->props.gpu_can_query_timestamp ||
-       !device->kmod.dev->props.timestamp_frequency)
+   if (!device->kmod.dev->props.gpu_can_query_timestamp)
       return 0;
 
-   return device->kmod.dev->props.timestamp_cycles_to_ns_factor;
+   if (device->kmod.dev->props.timestamp_frequency)
+      return device->kmod.dev->props.timestamp_cycles_to_ns_factor;
+
+#if defined(__aarch64__)
+   /* Valhall + Job Manager (kbase): the kernel module doesn't always report
+    * the frequency of the GPU system timestamp counter. That counter is the
+    * one of the Arm generic timer, so CNTFRQ_EL0, which EL0 is allowed to
+    * read, is its frequency. Firmware that doesn't program CNTFRQ leaves it at
+    * 0, and then there is no period and no timestamp support, as before. */
+   if (pan_arch(device->kmod.dev->props.gpu_id) == 9) {
+      uint64_t cntfrq;
+
+      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+      if (cntfrq)
+         return 1000000000.0f / (float)cntfrq;
+   }
+#endif
+
+   return 0;
 }
 
 void
@@ -1519,9 +1536,13 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
          /* On v10+ we can support up to 127 queues but this causes timeout on
             some CTS tests */
          .queueCount = arch >= 10 ? 2 : 1,
+         /* v9 (Job Manager) writes timestamps with WRITE_VALUE jobs and
+          * needs the counter frequency to be known. */
          .timestampValidBits =
-            arch >= 10 &&
-                  physical_device->kmod.dev->props.gpu_can_query_timestamp
+            (arch >= 10 &&
+             physical_device->kmod.dev->props.gpu_can_query_timestamp) ||
+                  (arch == 9 &&
+                   panvk_get_gpu_system_timestamp_period(physical_device) > 0)
                ? 64
                : 0,
          .minImageTransferGranularity = {1, 1, 1},

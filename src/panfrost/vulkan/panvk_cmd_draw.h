@@ -56,6 +56,12 @@ struct panvk_rendering_state {
    VkRenderingFlags flags;
    uint32_t layer_count;
    uint32_t view_mask;
+   /* Between vkCmdBeginRendering() and the vkCmdEndRendering() that ends or
+    * suspends the render pass instance. view_mask keeps its value after that,
+    * so it can't tell by itself whether it applies to a command recorded
+    * outside of a render pass (vkCmdWriteTimestamp2() needs to know). Only
+    * maintained by the Valhall Job Manager backend. */
+   bool active;
    enum u_tristate first_provoking_vertex;
 
    enum vk_rp_attachment_flags bound_attachments;
@@ -468,11 +474,7 @@ struct panvk_draw_info {
 
    enum mesa_prim prim;
 
-   /* gl_DrawID: index of this draw inside a multi-draw (JM backends only, 0
-    * for a plain single draw). */
-   uint32_t draw_id;
-
-#if PAN_ARCH < 10
+#if PAN_ARCH < 9
    uint32_t layer_id;
 #endif
 };

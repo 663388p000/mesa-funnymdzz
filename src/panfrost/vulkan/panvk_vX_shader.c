@@ -22,6 +22,7 @@
 
 #include "spirv/nir_spirv.h"
 #include "util/memstream.h"
+#include "util/format/u_format.h"
 #include "util/mesa-blake3.h"
 #include "util/shader_stats.h"
 #include "util/u_dynarray.h"
@@ -113,11 +114,6 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
    case nir_intrinsic_load_raw_vertex_offset:
       val = load_sysval(b, graphics, bit_size, vs.raw_vertex_offset);
       break;
-#endif
-
-#if PAN_ARCH < 10
-   /* The JM backends (Bifrost and Valhall) issue one draw per layer/view and
-    * pass the index through the layer_id sysval. */
    case nir_intrinsic_load_layer_id:
       assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
       val = load_sysval(b, graphics, bit_size, layer_id);
@@ -131,16 +127,37 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
       break;
 #endif
 
+#if PAN_ARCH == 9
+   case nir_intrinsic_load_raw_vertex_offset:
+      /* Valhall + JM has no raw_vertex_offset sysval (it is only filled in by
+       * the Bifrost vertex job).  The only v9 shader that still contains this
+       * intrinsic when it gets here is the transform feedback variant of the
+       * vertex shader (PANVK_VS_VARIANT_XFB, compiled without IDVS and
+       * launched as a COMPUTE job by launch_xfb_v9()): without a handler the
+       * compiler printed "Unhandled intrinsic load_raw_vertex_offset" and then
+       * crashed (vkCreateGraphicsPipelines() in the xfb and large_draw
+       * PanProbe tests).
+       *
+       * That job starts at its first vertex through the compute job's
+       * attribute_offset (see jm_emit_vertex_compute_job()), which the
+       * hardware adds on its own when it fetches attributes, so the raw
+       * vertex ID the shader sees is the zero-based thread index and nothing
+       * has to be subtracted from it.  If a capture with firstVertex != 0 ever
+       * lands at the wrong offset, return vs.first_vertex here instead. */
+      val = nir_imm_zero(b, 1, bit_size);
+      break;
+#endif
+
    case nir_intrinsic_load_draw_id:
       /* Multidraw is supported on v10. */
       if (PAN_ARCH >= 10)
          return false;
 
-      /* The JM backends record every draw of a multi-draw (vkCmdDrawMulti*EXT
-       * and drawCount > 1 indirect draws) as a separate draw and pass its
-       * index through a sysval. */
+      /* TODO: We only implement single-draw direct and indirect draws, so this
+       * is sufficient. We'll revisit this when we get around to implementing
+       * multidraw. */
       assert(b->shader->info.stage == MESA_SHADER_VERTEX);
-      val = load_sysval(b, graphics, bit_size, vs.draw_id);
+      val = nir_imm_int(b, 0);
       break;
 
    case nir_intrinsic_load_printf_buffer_address:
@@ -449,6 +466,376 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
    };
 }
 
+#if PAN_ARCH == 9
+/* Fallback used when the clip/cull distance emulation is off
+ * (instance->clip_cull is false, which is the default in DXVK compatibility
+ * mode, see panvk_resolve_clip_cull()).  DXVK's D3D9 vertex shaders declare
+ * gl_ClipDistance[] for user clip planes, so in compatibility mode shaders
+ * that write it have to compile anyway.  Drop the writes before the output
+ * variables are turned into temporaries and varyings: the clip planes are
+ * then simply not applied, and the back-end never sees
+ * VARYING_SLOT_CLIP_DIST*. */
+static bool
+strip_clip_cull_stores(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                       UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_deref &&
+       intr->intrinsic != nir_intrinsic_copy_deref)
+      return false;
+
+   /* store_deref: src[0] is the destination; copy_deref: src[0] too. */
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   if (!var || var->data.mode != nir_var_shader_out)
+      return false;
+
+   switch (var->data.location) {
+   case VARYING_SLOT_CLIP_DIST0:
+   case VARYING_SLOT_CLIP_DIST1:
+   case VARYING_SLOT_CULL_DIST0:
+   case VARYING_SLOT_CULL_DIST1:
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+panvk_strip_clip_cull_outputs(nir_shader *nir)
+{
+   bool progress = false;
+
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, strip_clip_cull_stores,
+            nir_metadata_control_flow, NULL);
+   if (!progress)
+      return;
+
+   /* Get rid of the now unused derefs first, otherwise the variables still
+    * count as used and nir_lower_io_vars_to_temporaries() would copy the
+    * (undefined) temporaries back into them. */
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+/* ---------------------------------------------------------------------------
+ * shaderClipDistance / shaderCullDistance emulation (Valhall + Job Manager)
+ *
+ * The hardware cannot clip against user planes or cull on a distance, so
+ * both are done with ordinary varyings and a discard in the fragment shader:
+ *
+ *  - The vertex shader writes the distances to plain vec4 outputs in the
+ *    CLIP_DIST0/1 slots: lane i of slot s holds gl_ClipDistance[4 * s + i],
+ *    unused lanes hold +1.0 ("inside").  Cull distances are turned into
+ *    per-vertex flags in the CULL_DIST0/1 slots (1.0 when the distance is
+ *    negative, else 0.0, unused lanes 0.0).
+ *  - A fragment lies outside a clip half-space when the interpolated clip
+ *    distance is negative (the distance is linear in clip space, so the
+ *    perspective-correct interpolation is exact), so the fragment shader
+ *    discards when the smallest interpolated clip distance is below zero.
+ *  - A primitive is culled when *all* of its vertices have a negative cull
+ *    distance, i.e. when the interpolated flag reaches 1.0 (barycentric
+ *    weights are convex), so the fragment shader discards when the largest
+ *    interpolated flag reaches PANVK_CULL_FLAG_KILL.
+ *
+ * The fragment-shader half is only applied when the vertex shader is known
+ * at compile time (it then reads exactly the slots the vertex shader writes);
+ * a fragment shader compiled on its own (graphics pipeline library) is left
+ * alone so that every such shader does not pay for a test it usually does not
+ * need, which means clip/cull are only applied by linked pipelines.
+ * Vertex shaders that do not write clip/cull distances are not touched at
+ * all, so no pipeline pays for the emulation unless it uses it.
+ *
+ * The distances captured by transform feedback are the clip distances (same
+ * lanes) but the cull *flags* instead of the cull distances.
+ */
+
+#define PANVK_DIST_MAX 8
+
+/* Three vertices with a flag of 1.0 interpolate to 1.0 only up to the
+ * precision of the interpolator, so "every vertex is culled" is detected a
+ * little below 1.0. */
+#define PANVK_CULL_FLAG_KILL (1.0f - 1.0f / 65536.0f)
+
+struct panvk_dist_elem {
+   nir_variable *var;
+   unsigned index;
+};
+
+struct panvk_dist_vars {
+   struct panvk_dist_elem clip[PANVK_DIST_MAX];
+   struct panvk_dist_elem cull[PANVK_DIST_MAX];
+   bool found;
+};
+
+/* Finds the variables of the given mode that hold gl_ClipDistance[] and
+ * gl_CullDistance[] elements.  They are either two separate compact arrays
+ * (CLIP_DIST0.. and CULL_DIST0..) or, after nir_lower_clip_cull_distance_arrays(),
+ * one array in CLIP_DIST0/1 holding the clip distances followed by the cull
+ * distances. */
+static void
+panvk_collect_dist_vars(nir_shader *nir, nir_variable_mode mode,
+                        struct panvk_dist_vars *dv)
+{
+   const unsigned nclip =
+      MIN2(nir->info.clip_distance_array_size, PANVK_DIST_MAX);
+
+   memset(dv, 0, sizeof(*dv));
+
+   nir_foreach_variable_with_modes(var, nir, mode) {
+      if (!var->data.compact || !glsl_type_is_array(var->type))
+         continue;
+
+      const unsigned loc = var->data.location;
+      const bool in_clip =
+         loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1;
+      const bool in_cull =
+         loc == VARYING_SLOT_CULL_DIST0 || loc == VARYING_SLOT_CULL_DIST1;
+
+      if (!in_clip && !in_cull)
+         continue;
+
+      const unsigned first =
+         (loc - (in_clip ? VARYING_SLOT_CLIP_DIST0 : VARYING_SLOT_CULL_DIST0)) *
+            4 + var->data.location_frac;
+      const unsigned len = glsl_get_length(var->type);
+
+      for (unsigned i = 0; i < len; i++) {
+         const unsigned d = first + i;
+         const struct panvk_dist_elem e = {.var = var, .index = i};
+
+         if (in_cull) {
+            if (d < PANVK_DIST_MAX)
+               dv->cull[d] = e;
+         } else if (d < nclip) {
+            dv->clip[d] = e;
+         } else if (d - nclip < PANVK_DIST_MAX) {
+            dv->cull[d - nclip] = e;
+         }
+      }
+
+      dv->found = true;
+   }
+}
+
+/* Turns the collected variables into plain shader temporaries so that the
+ * back-end never sees compact CLIP/CULL arrays. */
+static void
+panvk_dist_vars_to_temp(nir_shader *nir, const struct panvk_dist_vars *dv)
+{
+   for (unsigned i = 0; i < 2 * PANVK_DIST_MAX; i++) {
+      nir_variable *var = i < PANVK_DIST_MAX ? dv->clip[i].var
+                                             : dv->cull[i - PANVK_DIST_MAX].var;
+
+      if (!var || var->data.mode == nir_var_shader_temp)
+         continue;
+
+      var->data.mode = nir_var_shader_temp;
+      var->data.read_only = false;
+      var->data.compact = false;
+      var->data.location = 0;
+      var->data.location_frac = 0;
+   }
+
+   nir_fixup_deref_modes(nir);
+}
+
+static nir_variable *
+panvk_create_dist_slot_var(nir_shader *nir, nir_variable_mode mode,
+                           gl_varying_slot slot, const char *name)
+{
+   nir_variable *var = nir_variable_create(nir, mode, glsl_vec4_type(), name);
+
+   var->data.location = slot;
+   var->data.interpolation = INTERP_MODE_SMOOTH;
+   return var;
+}
+
+static bool
+panvk_lower_clip_cull_vs(nir_shader *nir)
+{
+   struct panvk_dist_vars dv;
+
+   panvk_collect_dist_vars(nir, nir_var_shader_out, &dv);
+   if (!dv.found)
+      return false;
+
+   const unsigned nclip =
+      MIN2(nir->info.clip_distance_array_size, PANVK_DIST_MAX);
+   const unsigned ncull =
+      MIN2(nir->info.cull_distance_array_size, PANVK_DIST_MAX);
+
+   /* Read the final values at the very end of the shader, after the copies
+    * that nir_lower_io_vars_to_temporaries() put there. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   nir_def *clip[PANVK_DIST_MAX], *cull[PANVK_DIST_MAX];
+   for (unsigned i = 0; i < PANVK_DIST_MAX; i++) {
+      clip[i] = i < nclip && dv.clip[i].var
+                   ? nir_load_array_var_imm(&b, dv.clip[i].var, dv.clip[i].index)
+                   : nir_imm_float(&b, 1.0f);
+
+      if (i < ncull && dv.cull[i].var) {
+         nir_def *d =
+            nir_load_array_var_imm(&b, dv.cull[i].var, dv.cull[i].index);
+
+         cull[i] = nir_b2f32(&b, nir_flt_imm(&b, d, 0.0));
+      } else {
+         cull[i] = nir_imm_float(&b, 0.0f);
+      }
+   }
+
+   panvk_dist_vars_to_temp(nir, &dv);
+
+   for (unsigned s = 0; s < 2; s++) {
+      if (nclip > s * 4) {
+         nir_variable *out = panvk_create_dist_slot_var(
+            nir, nir_var_shader_out, VARYING_SLOT_CLIP_DIST0 + s,
+            s ? "clip_dist1" : "clip_dist0");
+
+         nir_store_var(&b, out, nir_vec(&b, &clip[s * 4], 4), 0xf);
+      }
+
+      if (ncull > s * 4) {
+         nir_variable *out = panvk_create_dist_slot_var(
+            nir, nir_var_shader_out, VARYING_SLOT_CULL_DIST0 + s,
+            s ? "cull_flag1" : "cull_flag0");
+
+         nir_store_var(&b, out, nir_vec(&b, &cull[s * 4], 4), 0xf);
+      }
+   }
+
+   /* The arrays are gone. */
+   nir->info.clip_distance_array_size = 0;
+   nir->info.cull_distance_array_size = 0;
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+/* Smallest (min) or largest (max) of the four lanes of v. */
+static nir_def *
+panvk_reduce_lanes(nir_builder *b, nir_def *v, bool use_min)
+{
+   nir_def *l[4];
+
+   for (unsigned i = 0; i < 4; i++)
+      l[i] = nir_channel(b, v, i);
+
+   return use_min ? nir_fmin(b, nir_fmin(b, l[0], l[1]), nir_fmin(b, l[2], l[3]))
+                  : nir_fmax(b, nir_fmax(b, l[0], l[1]), nir_fmax(b, l[2], l[3]));
+}
+
+/* vs_outputs: bit mask (1 << gl_varying_slot) of the slots the linked vertex
+ * shader writes, or 0 when the vertex shader is not known. */
+static bool
+panvk_lower_clip_cull_fs(nir_shader *nir, uint64_t vs_outputs)
+{
+   struct panvk_dist_vars old;
+
+   panvk_collect_dist_vars(nir, nir_var_shader_in, &old);
+
+   const uint64_t present =
+      vs_outputs & (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 |
+                    VARYING_BIT_CULL_DIST0 | VARYING_BIT_CULL_DIST1);
+
+   if (!old.found && !present)
+      return false;
+
+   /* A fragment shader that reads gl_ClipDistance[]/gl_CullDistance[] gets
+    * them from temporaries that are filled in below. */
+   if (old.found)
+      panvk_dist_vars_to_temp(nir, &old);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *slot_val[4] = {NULL, NULL, NULL, NULL};
+   nir_def *clip_min = NULL, *cull_max = NULL;
+
+   for (unsigned s = 0; s < 4; s++) {
+      const gl_varying_slot slot = VARYING_SLOT_CLIP_DIST0 + s;
+      static const char *const names[4] = {"clip_dist0", "clip_dist1",
+                                           "cull_flag0", "cull_flag1"};
+
+      if (!(present & BITFIELD64_BIT(slot)))
+         continue;
+
+      nir_variable *in =
+         panvk_create_dist_slot_var(nir, nir_var_shader_in, slot, names[s]);
+
+      slot_val[s] = nir_load_var(&b, in);
+
+      if (s < 2) {
+         nir_def *m = panvk_reduce_lanes(&b, slot_val[s], true);
+
+         clip_min = clip_min ? nir_fmin(&b, clip_min, m) : m;
+      } else {
+         nir_def *m = panvk_reduce_lanes(&b, slot_val[s], false);
+
+         cull_max = cull_max ? nir_fmax(&b, cull_max, m) : m;
+      }
+   }
+
+   nir_def *kill = NULL;
+
+   if (clip_min)
+      kill = nir_flt_imm(&b, clip_min, 0.0);
+
+   if (cull_max) {
+      nir_def *culled = nir_fge_imm(&b, cull_max, PANVK_CULL_FLAG_KILL);
+
+      kill = kill ? nir_ior(&b, kill, culled) : culled;
+   }
+
+   if (kill) {
+      nir_discard_if(&b, kill);
+      nir->info.fs.uses_discard = true;
+   }
+
+   for (unsigned i = 0; i < PANVK_DIST_MAX; i++) {
+      if (old.clip[i].var) {
+         /* Lanes the vertex shader did not write are "inside". */
+         nir_def *v = slot_val[i / 4] ? nir_channel(&b, slot_val[i / 4], i % 4)
+                                      : nir_imm_float(&b, 1.0f);
+
+         nir_store_array_var_imm(&b, old.clip[i].var, old.clip[i].index, v, 1);
+      }
+
+      if (old.cull[i].var) {
+         nir_store_array_var_imm(&b, old.cull[i].var, old.cull[i].index,
+                                 nir_imm_float(&b, 0.0f), 1);
+      }
+   }
+
+   nir->info.clip_distance_array_size = 0;
+   nir->info.cull_distance_array_size = 0;
+
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
+/* Slots of the linked vertex shader, as a bit mask for
+ * panvk_lower_clip_cull_fs(). */
+static uint64_t
+panvk_vs_output_slot_mask(const struct pan_varying_layout *layout)
+{
+   uint64_t mask = 0;
+
+   if (!layout)
+      return 0;
+
+   for (unsigned i = 0; i < layout->count; i++) {
+      const struct pan_varying_slot *slot =
+         pan_varying_layout_slot_at(layout, i);
+
+      if (slot && slot->location < 64)
+         mask |= BITFIELD64_BIT(slot->location);
+   }
+
+   return mask;
+}
+#endif
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
@@ -456,12 +843,26 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
 {
    struct panvk_physical_device *pdev = to_panvk_physical_device(vk_pdev);
 
+#if PAN_ARCH == 9
+   const bool clip_cull = to_panvk_instance(pdev->vk.instance)->clip_cull;
+
+   if (nir->info.stage == MESA_SHADER_VERTEX && !clip_cull)
+      panvk_strip_clip_cull_outputs(nir);
+#endif
+
    /* Ensure to regroup output variables at the same location */
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_opt_vectorize_io_vars, nir_var_shader_out);
 
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
+
+#if PAN_ARCH == 9
+   /* Also needs the out temporaries: the distances are read back once all
+    * of them have been written. */
+   if (nir->info.stage == MESA_SHADER_VERTEX && clip_cull)
+      NIR_PASS(_, nir, panvk_lower_clip_cull_vs);
+#endif
 
 #if PAN_ARCH < 9
    /* This needs to be done just after the io_to_temporaries pass, because we
@@ -548,6 +949,14 @@ panvk_hash_state(struct vk_physical_device *device,
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
    }
+
+#if PAN_ARCH == 9
+   /* Decides whether the vertex shaders get the clip/cull distance varyings
+    * and the fragment shaders the matching discard. */
+   const bool clip_cull = to_panvk_instance(device->instance)->clip_cull;
+
+   _mesa_blake3_update(&blake3_ctx, &clip_cull, sizeof(clip_cull));
+#endif
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
 }
@@ -843,6 +1252,103 @@ glsl_type_size(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
+#if PAN_ARCH == 9
+/* robustImageAccess2 for storage image loads on Valhall + Job Manager.
+ *
+ * The hardware already bounds-checks the load: the coordinates are compared at
+ * full width (x = 65537 and negative coordinates read zero like any other
+ * out-of-bounds texel) and red, green and blue come back as zero. What it gets
+ * the wrong way round is the alpha of an out-of-bounds texel: 1 for a view
+ * with an alpha channel and 0 for one without, where robustImageAccess2 wants
+ * (0, 0, 0, 0) and (0, 0, 0, 1) respectively. So, instead of guarding the whole
+ * access, only the alpha of the loads that read it needs a select:
+ *
+ *    alpha = any(coord >= size) ? (format has alpha ? 0 : 1) : alpha
+ *
+ * The size is the one imageSize() reports, from the image descriptor, so a null
+ * descriptor (size 0) is out of bounds everywhere. A typed load knows its
+ * format and picks the alpha at compile time. A format-less one doesn't, and
+ * inverts the hardware's out-of-bounds alpha, which is the opposite of the
+ * right one by the above.
+ *
+ * Loads that don't use alpha (fewer than 4 components), stores, atomics and
+ * texel buffers need nothing here.
+ */
+static bool
+panvk_lower_robust_image_load_alpha(nir_builder *b, nir_intrinsic_instr *intr,
+                                    UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_deref_load ||
+       intr->def.num_components < 4 || intr->def.bit_size == 64)
+      return false;
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
+       dim != GLSL_SAMPLER_DIM_3D && dim != GLSL_SAMPLER_DIM_CUBE)
+      return false;
+
+   const bool array = nir_intrinsic_image_array(intr);
+   const bool cube = dim == GLSL_SAMPLER_DIM_CUBE;
+   /* A cube is addressed as (x, y, layer * 6 + face): its size has no third
+    * component unless it is an array, and then that one counts cubes. */
+   const unsigned ncoords = nir_image_intrinsic_coord_components(intr);
+   const unsigned nsize = cube ? (array ? 3 : 2) : ncoords;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *coords = intr->src[1].ssa;
+   nir_def *size =
+      nir_image_deref_size(b, nsize, 32, intr->src[0].ssa, nir_imm_int(b, 0),
+                           .image_dim = dim, .image_array = array,
+                           .access = nir_intrinsic_access(intr));
+
+   nir_def *oob = NULL;
+   for (unsigned c = 0; c < MIN2(ncoords, 3); c++) {
+      nir_def *limit = nir_channel(b, size, MIN2(c, nsize - 1));
+      if (cube && c == 2)
+         limit = array ? nir_imul_imm(b, limit, 6) : nir_imm_int(b, 6);
+
+      /* Unsigned, so a negative coordinate is out of bounds too. */
+      nir_def *c_oob = nir_uge(b, nir_channel(b, coords, c), limit);
+      oob = oob ? nir_ior(b, oob, c_oob) : c_oob;
+   }
+
+   b->cursor = nir_after_instr(&intr->instr);
+
+   const unsigned bit_size = intr->def.bit_size;
+   const bool is_float =
+      nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) ==
+      nir_type_float;
+   const enum pipe_format format = nir_intrinsic_format(intr);
+   nir_def *hw_alpha = nir_channel(b, &intr->def, 3);
+   nir_def *oob_alpha;
+
+   if (format != PIPE_FORMAT_NONE) {
+      const bool one = !util_format_has_alpha(format);
+
+      oob_alpha = is_float ? nir_imm_floatN_t(b, one, bit_size)
+                           : nir_imm_intN_t(b, one, bit_size);
+   } else {
+      nir_def *no_alpha = nir_ieq_imm(b, hw_alpha, 0);
+
+      oob_alpha = is_float ? nir_b2fN(b, no_alpha, bit_size)
+                           : nir_b2iN(b, no_alpha, bit_size);
+   }
+
+   nir_def *alpha = nir_bcsel(b, oob, oob_alpha, hw_alpha);
+   nir_def *res = nir_vector_insert_imm(b, &intr->def, alpha, 3);
+
+   nir_def_rewrite_uses_after(&intr->def, res);
+   return true;
+}
+
+static bool
+panvk_lower_robust_image_access2(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, panvk_lower_robust_image_load_alpha,
+                                     nir_metadata_control_flow, NULL);
+}
+#endif /* PAN_ARCH == 9 */
+
 static void
 panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
                 uint32_t set_layout_count,
@@ -871,6 +1377,13 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
     */
    if (PAN_ARCH < 9)
       NIR_PASS(_, nir, pan_nir_lower_image_ms);
+
+#if PAN_ARCH == 9
+   /* Needs the image derefs and generates image_deref_size, like the above. */
+   if (rs->images ==
+       VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT)
+      NIR_PASS(_, nir, panvk_lower_robust_image_access2);
+#endif
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
@@ -1431,8 +1944,8 @@ panvk_compile_shader(struct panvk_device *dev,
          const enum panvk_vs_variant v = compile_order[pass];
          struct panvk_shader_variant *variant = &shader->variants[v];
 
-         /* The XFB variant is a NO-IDVS vertex shader launched through a
-          * compute job; Bifrost has no such path, Valhall (JM and CSF) has. */
+         /* The XFB variant is also built on Valhall + Job Manager, where it
+          * runs as a compute job (launch_xfb_v9()). */
          if (v == PANVK_VS_VARIANT_XFB &&
              (PAN_ARCH < 9 || info->nir->xfb_info == NULL))
             continue;
@@ -1545,6 +2058,13 @@ panvk_compile_shader(struct panvk_device *dev,
 
       if (state && state->ms && state->ms->sample_shading_enable)
          nir->info.fs.uses_sample_shading = true;
+
+#if PAN_ARCH == 9
+      /* Clip/cull distance test; needs the vertex shader's output slots
+       * (0 when the vertex shader is not known). */
+      NIR_PASS(_, nir, panvk_lower_clip_cull_fs,
+               panvk_vs_output_slot_mask(vs_varying_layout));
+#endif
 
       /* We need to lower input attachments before we lower descriptors */
       NIR_PASS(_, nir, panvk_per_arch(nir_lower_input_attachment_loads),

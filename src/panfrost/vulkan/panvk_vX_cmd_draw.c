@@ -828,10 +828,6 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH < 9
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
                   info->vertex.raw_offset);
-#endif
-
-#if PAN_ARCH < 10
-   set_gfx_sysval(cmdbuf, dirty_sysvals, vs.draw_id, info->draw_id);
    set_gfx_sysval(cmdbuf, dirty_sysvals, layer_id, info->layer_id);
 #endif
 
@@ -867,11 +863,21 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
        * enabled. This results in slightly incorrect fragment depth values, and
        * doesn't help with the precision loss, but at least clipping isn't
        * completely broken.
+       *
+       * An exactly empty range (minDepth == maxDepth, e.g. D3D MinZ == MaxZ
+       * sky boxes / HUDs / depth-only passes at a fixed depth) is left alone:
+       * the spec gives z = minDepth for every fragment, and widening it would
+       * turn that into a +-MIN_DEPTH_CLIP_RANGE/2 gradient instead of the exact
+       * flat value. The window-space Z of such a viewport carries no
+       * clip-space Z to cull on anyway, so widening could never make the depth
+       * clip work for it. Cost: out-of-range pixels of a zero-range viewport
+       * are drawn at minDepth instead of being clipped (dEQP
+       * inverted_depth_ranges.nodepthclamp_deltazero).
        */
       float z_min = viewport->minDepth;
       float z_max = viewport->maxDepth;
       if (vk_rasterization_state_depth_clip_enable(rs) &&
-          fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
+          z_max != z_min && fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
          float z_sign = z_min <= z_max ? 1.0f : -1.0f;
 
          float z_center = 0.5f * (z_max + z_min);

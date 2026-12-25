@@ -54,6 +54,18 @@ struct panvk_instance {
 
    struct panvk_drirc drirc;
 
+   /* DXVK compatibility mode (only honoured on Valhall + Job Manager, see
+    * panvk_resolve_dxvk_compat() in panvk_instance.c and the feature/limit
+    * overrides in panvk_vX_physical_device.c). */
+   bool dxvk_compat;
+
+   /* Real shaderClipDistance/shaderCullDistance emulation (vertex shader
+    * varyings + fragment shader discard, Valhall + Job Manager only, see
+    * panvk_lower_clip_cull_vs() in panvk_vX_shader.c).  When false the
+    * capabilities are only accepted in DXVK compatibility mode and the
+    * outputs are dropped.  Resolved by panvk_resolve_clip_cull(). */
+   bool clip_cull;
+
    uint8_t driver_build_sha[BLAKE3_KEY_LEN];
 
    struct {

@@ -89,10 +89,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_maintenance8 = PAN_ARCH >= 9,
       .KHR_maintenance9 = PAN_ARCH >= 9,
       .KHR_map_memory2 = PAN_ARCH >= 9,
-      /* One draw per view on the Job Manager backends (v6/v7/v9, see the layer
-       * loop in jm/panvk_vX_cmd_draw.c), NIR view lowering on v10-v13 and
-       * native support on v14. */
-      .KHR_multiview = true,
+      .KHR_multiview = PAN_ARCH >= 10,
       .KHR_pipeline_binary = true,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
@@ -146,10 +143,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps =
          device->kmod.dev->props.gpu_can_query_timestamp,
-      /* CSF predicates in the command stream. Valhall/JM has no predication,
-       * so the predicate is evaluated on the CPU when the batch is submitted
-       * (see jm/panvk_vX_cmd_cond_render.c). Not implemented on Bifrost/JM. */
-      .EXT_conditional_rendering = PAN_ARCH >= 9,
+      /* Only the CSF backend implements CmdBegin/EndConditionalRendering. */
+      .EXT_conditional_rendering = PAN_ARCH >= 10,
       .EXT_color_write_enable = true,
       /* The DCD conservative-rasterization mode only exists on v11+ (see
        * the DRAW setup in csf/panvk_vX_cmd_draw.c); on v9/v10 the extension
@@ -209,9 +204,7 @@ panvk_per_arch(get_physical_device_extensions)(
        * residency/eviction control (UMA, no dedicated VRAM), so
        * VkMemoryPriorityAllocateInfoEXT is accepted and ignored. */
       .EXT_memory_priority = true,
-      /* Implemented by the JM backends (v6/v7/v9) as a loop of single draws
-       * (the entrypoints live in jm/panvk_vX_cmd_draw.c). */
-      .EXT_multi_draw = PAN_ARCH < 10,
+      .EXT_multi_draw = PAN_ARCH < 9,
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
       .EXT_provoking_vertex = true,
@@ -237,10 +230,11 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_swapchain_maintenance1 = true,
 #endif
       .EXT_texel_buffer_alignment = true,
-      /* Software XFB path: an XFB vertex-shader variant plus one compute
-       * launch per draw. Implemented by csf/panvk_vX_cmd_xfb.c (v10+) and by
-       * jm/panvk_vX_cmd_xfb.c (v9 only: the NO-IDVS vertex variant needs the
-       * Valhall compiler and Bifrost has no compute job that can run it). */
+      /* The software XFB path (XFB vertex-shader variant + one compute
+       * launch per draw) exists on CSF and, through jm/panvk_vX_cmd_xfb.c, on
+       * Valhall + Job Manager.  Bifrost JM (v6/v7) has no entrypoints for it,
+       * so advertising it there would end in a call through a NULL function
+       * pointer. */
       .EXT_transform_feedback = PAN_ARCH >= 9,
       .EXT_astc_decode_mode = PAN_ARCH >= 9,
       .EXT_texture_compression_astc_hdr = true,
@@ -322,6 +316,32 @@ panvk_per_arch(get_physical_device_features)(
     * binding paths that can only fail at submit time. */
    bool has_sparse = PAN_ARCH >= 10 && !device->kbase_node_path[0];
 
+   /* DXVK compatibility mode (Valhall + Job Manager only, see
+    * panvk_resolve_dxvk_compat()).  DXVK's D3D9 front-end enables
+    * geometryShader, fillModeNonSolid, multiViewport, shaderClipDistance,
+    * shaderCullDistance and textureCompressionBC without looking at what the
+    * device reports, and vkCreateDevice() then fails with
+    * VK_ERROR_FEATURE_NOT_PRESENT.  D3D9 never uses geometry shaders or more
+    * than one viewport, so these features are reported as supported and the
+    * parts the hardware path cannot do are handled conservatively:
+    *
+    *  - geometry/tessellation pipelines are still rejected at pipeline
+    *    creation (panvk_compile_shader() returns VK_ERROR_FEATURE_NOT_PRESENT),
+    *  - VK_POLYGON_MODE_LINE/POINT triangles are drawn filled,
+    *  - only viewport/scissor 0 is programmed,
+    *  - clip/cull distance outputs of vertex shaders are dropped unless the
+    *    real emulation is switched on (PANVK_CLIP_CULL=1, see below),
+    *  - BC1-BC3 work, BC4-BC7 stay unsupported (applications are expected to
+    *    query the per-format properties, as DXVK does). */
+   const bool dxvk_compat = PAN_ARCH == 9 && instance->dxvk_compat;
+
+   /* Real shaderClipDistance/shaderCullDistance (Valhall + Job Manager): the
+    * distances are carried to the fragment shader as varyings and the
+    * fragment shader discards (panvk_lower_clip_cull_vs() and
+    * panvk_lower_clip_cull_fs() in panvk_vX_shader.c).  On by default except
+    * in DXVK compatibility mode (see panvk_resolve_clip_cull()). */
+   const bool clip_cull = PAN_ARCH == 9 && instance->clip_cull;
+
    *features = (struct vk_features){
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -330,36 +350,43 @@ panvk_per_arch(get_physical_device_features)(
       .independentBlend = true,
       /* There is no GS/tessellation lowering in the compiler pipeline: the
        * Bifrost backend hits 'Unhandled intrinsic load_per_vertex_input'
-       * and crashes. Don't promise what can't be compiled. */
-      .geometryShader = false,
+       * and crashes. Don't promise what can't be compiled -- except in DXVK
+       * compatibility mode, where the flag is only there to satisfy
+       * vkCreateDevice() and GS pipelines are rejected cleanly. */
+      .geometryShader = dxvk_compat,
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
       /* Bifrost JM can only run a single indirect draw (drawCount == 1). */
       .multiDrawIndirect = PAN_ARCH >= 9,
-      /* Valhall/JM resolves indirect draws on the CPU at submit time; the
-       * per-instance attribute descriptors of an indirect draw are patched
-       * with the firstInstance that was read back (see jm_apply_indirect_draw
-       * in jm/panvk_vX_gpu_queue.c). */
-      .drawIndirectFirstInstance = true,
+      /* Valhall/JM resolves indirect draws on the CPU at submit time and
+       * can't rebuild the per-instance attribute offsets that depend on
+       * firstInstance, so don't promise it there. */
+      .drawIndirectFirstInstance = PAN_ARCH != 9,
       .depthClamp = true,
       .depthBiasClamp = true,
       /* The hardware has no polygon mode and nothing in the driver lowers
        * VK_POLYGON_MODE_LINE/POINT (extendedDynamicState3PolygonMode is off
        * too): triangles were silently drawn filled. Native point/line
-       * *topologies* are unaffected by this feature. */
-      .fillModeNonSolid = false,
+       * *topologies* are unaffected by this feature.  Reported only in DXVK
+       * compatibility mode (wireframe/point fill is then drawn filled). */
+      .fillModeNonSolid = dxvk_compat,
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = false,
-      /* maxViewports is 1 and the viewport index output isn't handled. */
-      .multiViewport = false,
+      /* maxViewports is 1 and the viewport index output isn't handled.
+       * DXVK compatibility mode reports it (only viewport 0 is used). */
+      .multiViewport = dxvk_compat,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = has_texture_compression_etc2(device),
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
-      .textureCompressionBC = has_texture_compression_bc(device),
+      /* In DXVK compatibility mode this is reported even though only the
+       * formats the hardware really decodes (BC1-BC3 on Mali-G57) are usable;
+       * the per-format properties stay accurate. */
+      .textureCompressionBC =
+         dxvk_compat || has_texture_compression_bc(device),
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
       /* On v13+, the hardware isn't speculatively referencing to invalid
@@ -378,9 +405,12 @@ panvk_per_arch(get_physical_device_features)(
       .shaderSampledImageArrayDynamicIndexing = true,
       .shaderStorageBufferArrayDynamicIndexing = true,
       .shaderStorageImageArrayDynamicIndexing = true,
-      /* maxClipDistances/maxCullDistances are 0: no HW/compiler support. */
-      .shaderClipDistance = false,
-      .shaderCullDistance = false,
+      /* No HW support: emulated with varyings + a fragment shader discard
+       * (clip_cull).  DXVK compatibility mode without the emulation accepts
+       * the capabilities and drops the outputs (D3D9 user clip planes are
+       * then not applied). */
+      .shaderClipDistance = clip_cull || dxvk_compat,
+      .shaderCullDistance = clip_cull || dxvk_compat,
       .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
@@ -395,7 +425,9 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency8Samples = false,
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
-      .variableMultisampleRate = false,
+      /* Valhall + Job Manager: an attachment-less pass can mix sample counts,
+       * see v9_attachmentless_samples(). */
+      .variableMultisampleRate = PAN_ARCH == 9,
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
@@ -527,7 +559,7 @@ panvk_per_arch(get_physical_device_features)(
       .maintenance9 = true,
 
       /* VK_EXT_multi_draw */
-      .multiDraw = PAN_ARCH < 10,
+      .multiDraw = PAN_ARCH < 9,
 
       /* VK_EXT_memory_priority */
       .memoryPriority = true,
@@ -617,11 +649,7 @@ panvk_per_arch(get_physical_device_features)(
       .indirectMemoryCopy = PAN_ARCH >= 9,
 
       /* VK_EXT_conditional_rendering */
-      .conditionalRendering = PAN_ARCH >= 9,
-      /* On the Job Manager the predicate of a draw is resolved when its batch
-       * is submitted; the batches of an executed secondary command buffer are
-       * submitted on their own and have no way to see the primary's
-       * predicate. */
+      .conditionalRendering = PAN_ARCH >= 10,
       .inheritedConditionalRendering = PAN_ARCH >= 10,
 
       /* VK_EXT_transform_feedback */
@@ -861,6 +889,10 @@ panvk_per_arch(get_physical_device_properties)(
    const bool has_disk_cache = device->vk.disk_cache != NULL;
    const bool has_sparse = PAN_ARCH >= 10 && !device->kbase_node_path[0];
 
+   /* See the matching comments in get_physical_device_features(). */
+   const bool dxvk_compat = PAN_ARCH == 9 && instance->dxvk_compat;
+   const bool clip_cull = PAN_ARCH == 9 && instance->clip_cull;
+
    /* Ensure that the max threads count per workgroup is valid for Bifrost */
    assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
 
@@ -1015,7 +1047,9 @@ panvk_per_arch(get_physical_device_properties)(
          PAN_ARCH >= 10 ? UINT32_MAX : (PAN_ARCH == 9 ? 65535 : 1),
       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
       .maxSamplerAnisotropy = 16,
-      .maxViewports = 1,
+      /* The spec wants at least 16 once multiViewport is reported; only
+       * viewport/scissor 0 is ever programmed. */
+      .maxViewports = dxvk_compat ? 16 : 1,
       .maxViewportDimensions = {MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION},
       .viewportBoundsRange = {-2.0f * MAX_FRAMEBUFFER_DIMENSION, 2.0f * MAX_FRAMEBUFFER_DIMENSION - 1.0f},
       .viewportSubPixelBits = 0,
@@ -1050,12 +1084,15 @@ panvk_per_arch(get_physical_device_properties)(
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
       .timestampComputeAndGraphics =
-         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
+         (PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp) ||
+         (PAN_ARCH == 9 && panvk_get_gpu_system_timestamp_period(device) > 0),
       .timestampPeriod =
-         PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
-      .maxClipDistances = 0,
-      .maxCullDistances = 0,
-      .maxCombinedClipAndCullDistances = 0,
+         PAN_ARCH >= 9 ? panvk_get_gpu_system_timestamp_period(device) : 0,
+      /* Emulated (clip_cull) or, in DXVK compatibility mode, accepted and
+       * dropped. */
+      .maxClipDistances = (clip_cull || dxvk_compat) ? 8 : 0,
+      .maxCullDistances = (clip_cull || dxvk_compat) ? 8 : 0,
+      .maxCombinedClipAndCullDistances = (clip_cull || dxvk_compat) ? 8 : 0,
       .discreteQueuePriorities = 2,
       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
       .lineWidthRange = {0.0, 7.9921875},
@@ -1348,11 +1385,12 @@ panvk_per_arch(get_physical_device_properties)(
       .maxTransformFeedbackStreamDataSize = PAN_ARCH >= 9 ? 2048 : 0,
       .maxTransformFeedbackBufferDataSize = PAN_ARCH >= 9 ? 512 : 0,
       .maxTransformFeedbackBufferDataStride = PAN_ARCH >= 9 ? 2048 : 0,
-      /* No VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT on the JM backend. */
+      /* Queries and vkCmdDrawIndirectByteCountEXT need the CSF command
+       * stream (byte offsets kept in memory); the Job Manager path resolves
+       * the capture offsets on the CPU at submit time instead. */
       .transformFeedbackQueries = PAN_ARCH >= 10,
-      .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 9,
-      .transformFeedbackRasterizationStreamSelect = PAN_ARCH >= 9,
-      /* vkCmdDrawIndirectByteCountEXT is not implemented on the JM backend. */
+      .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 10,
+      .transformFeedbackRasterizationStreamSelect = PAN_ARCH >= 10,
       .transformFeedbackDraw = PAN_ARCH >= 10,
 
       /* VK_EXT_shader_tile_image */

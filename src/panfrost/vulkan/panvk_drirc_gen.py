@@ -36,6 +36,21 @@ def declare_options():
           "Enable fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics on any "
           "architecture. (This may not work reliably and is for debug purposes only!)",
           c_name="force_enable_shader_atomics"),
+        B("pan_dxvk_compat", False,
+          "DXVK compatibility mode (Valhall + Job Manager only). The D3D9 "
+          "front-end of DXVK unconditionally enables geometryShader, fillModeNonSolid, "
+          "multiViewport, shaderClipDistance, shaderCullDistance and "
+          "textureCompressionBC, and vkCreateDevice() fails with "
+          "VK_ERROR_FEATURE_NOT_PRESENT when one of them is missing. With this "
+          "option the driver reports them as supported although the hardware "
+          "path cannot honour them (geometry/tessellation pipelines are still "
+          "rejected, wireframe is drawn filled, clip/cull distances are "
+          "dropped unless PANVK_CLIP_CULL=1 turns the emulation on, only "
+          "viewport 0 is used, BC4-BC7 stay unsupported). "
+          "Enabled automatically when the engine name reported by the "
+          "application is DXVK. The environment variable PANVK_DXVK_COMPAT "
+          "(0 or 1) overrides everything.",
+          c_name="dxvk_compat"),
     ]
 
     debug_options = []

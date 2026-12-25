@@ -70,9 +70,26 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
       reports_per_query = 1;
       break;
    }
+#elif PAN_ARCH == 9
+   case VK_QUERY_TYPE_TIMESTAMP: {
+      /* Valhall + Job Manager: a single plain 64-bit report, written by a
+       * WRITE_VALUE SYSTEM_TIMESTAMP job (see CmdWriteTimestamp2()). */
+      reports_per_query = 1;
+      break;
+   }
 #endif
    default:
-      UNREACHABLE("Unsupported query type");
+      /* Bifrost + Job Manager timestamp queries (timestampValidBits is 0
+       * there) and the other query types we don't implement.  This used to be
+       * UNREACHABLE(), which is undefined behaviour in release builds:
+       * reports_per_query stayed uninitialised, the pool got a garbage
+       * stride, nothing ever marked the query available and the first
+       * vkGetQueryPoolResults(WAIT) ran into the query timeout and
+       * VK_ERROR_DEVICE_LOST (bc_perf in PanProbe).  Fail cleanly instead. */
+      vk_query_pool_destroy(&device->vk, pAllocator, &pool->vk);
+      return vk_errorf(device, VK_ERROR_FEATURE_NOT_PRESENT,
+                       "query type %u is not supported",
+                       (unsigned)pCreateInfo->queryType);
    }
 
    pool->reports_per_query = reports_per_query;
@@ -279,6 +296,12 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
             break;
          }
          case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
+            if (write_results)
+               cpu_write_query_result(dst, 0, flags, src[0].value);
+            break;
+         }
+#elif PAN_ARCH == 9
+         case VK_QUERY_TYPE_TIMESTAMP: {
             if (write_results)
                cpu_write_query_result(dst, 0, flags, src[0].value);
             break;

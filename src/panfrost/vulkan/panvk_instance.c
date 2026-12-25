@@ -9,6 +9,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string.h>
+
 #include "util/build_id.h"
 #include "panvk_drirc.h"
 #include "util/mesa-blake3.h"
@@ -261,6 +263,64 @@ panvk_kmod_free(const struct pan_kmod_allocator *allocator, void *data)
    return vk_free(vkalloc, data);
 }
 
+/* Decide whether the DXVK compatibility mode is on.
+ *
+ * DXVK's D3D9 front-end enables geometryShader, fillModeNonSolid,
+ * multiViewport, shaderClipDistance, shaderCullDistance and
+ * textureCompressionBC unconditionally, and vkCreateDevice() fails with
+ * VK_ERROR_FEATURE_NOT_PRESENT when the device does not report all of them.
+ *
+ * Precedence: PANVK_DXVK_COMPAT env var ("0"/"false"/"off"/"no" = off, any
+ * other value = on), then the pan_dxvk_compat drirc option (00-panvk-defaults
+ * turns it on for the "DXVK" engine), then a built-in match of the engine name
+ * (anything starting with "DXVK": DXVK, DXVK-native and forks).  The built-in
+ * match exists because Android apps that load this driver by hand usually have
+ * no drirc.d directory on the search path, so the conf entry would never be
+ * seen there. */
+static bool
+panvk_resolve_dxvk_compat(const struct panvk_instance *instance)
+{
+   const char *env = os_get_option("PANVK_DXVK_COMPAT");
+
+   if (env && env[0]) {
+      return strcmp(env, "0") != 0 && strcmp(env, "false") != 0 &&
+             strcmp(env, "off") != 0 && strcmp(env, "no") != 0;
+   }
+
+   if (instance->drirc.misc.dxvk_compat)
+      return true;
+
+   const char *engine = instance->vk.app_info.engine_name;
+   return engine && !strncmp(engine, "DXVK", 4);
+}
+
+/* Decide whether shaderClipDistance/shaderCullDistance are really emulated
+ * (Valhall + Job Manager).
+ *
+ * The emulation costs extra varyings in the vertex shader and a discard in
+ * the fragment shader of every pipeline whose vertex shader writes clip/cull
+ * distances.  DXVK's D3D9 front-end declares and writes gl_ClipDistance[] in
+ * every vertex shader (the number of enabled planes is only a run-time value),
+ * so enabling the emulation for DXVK would make every D3D9 draw slower to
+ * support the few titles that use SetClipPlane().  In DXVK compatibility
+ * mode it is therefore opt-in; everywhere else it is on by default.
+ *
+ * Precedence: PANVK_CLIP_CULL env var ("0"/"false"/"off"/"no" = off, any other
+ * value = on), then the default described above.  Must run after
+ * instance->dxvk_compat has been resolved. */
+static bool
+panvk_resolve_clip_cull(const struct panvk_instance *instance)
+{
+   const char *env = os_get_option("PANVK_CLIP_CULL");
+
+   if (env && env[0]) {
+      return strcmp(env, "0") != 0 && strcmp(env, "false") != 0 &&
+             strcmp(env, "off") != 0 && strcmp(env, "no") != 0;
+   }
+
+   return !instance->dxvk_compat;
+}
+
 static void
 panvk_init_dri_options(struct panvk_instance *instance)
 {
@@ -272,6 +332,14 @@ panvk_init_dri_options(struct panvk_instance *instance)
                               .engineName = instance->vk.app_info.engine_name,
                               .engineVersion = instance->vk.app_info.engine_version,
                            });
+
+   instance->dxvk_compat = panvk_resolve_dxvk_compat(instance);
+   instance->clip_cull = panvk_resolve_clip_cull(instance);
+
+   if (instance->dxvk_compat)
+      mesa_logi("panvk: DXVK compatibility mode enabled (engine \"%s\")",
+                instance->vk.app_info.engine_name ?
+                   instance->vk.app_info.engine_name : "");
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
