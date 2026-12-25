@@ -435,6 +435,8 @@ void panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf);
 struct panvk_buffer;
 
 struct panvk_draw_info {
+   uint32_t draw_id;
+   uint32_t layer_id;
    struct {
       uint64_t buffer_dev_addr;
       uint64_t buffer_size;
@@ -442,8 +444,8 @@ struct panvk_draw_info {
       uint32_t offset;
       bool restart_enable;
    } index;
-
    struct {
+   	
 #if PAN_ARCH < 9
       int32_t raw_offset;
 #endif
@@ -471,14 +473,6 @@ struct panvk_draw_info {
       uint64_t count_offset;
       uint32_t count_index;
    } indirect;
-
-   enum mesa_prim prim;
-
-#if PAN_ARCH < 9
-   uint32_t layer_id;
-#endif
-};
-
 #define panvk_draw_info_index(__cmdbuf, __offset) {                            \
    .buffer_dev_addr = (__cmdbuf)->state.gfx.ib.dev_addr,                       \
    .buffer_size = (__cmdbuf)->state.gfx.ib.size,                               \
