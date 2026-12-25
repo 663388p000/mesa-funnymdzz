@@ -295,10 +295,11 @@ _Static_assert(offsetof(struct panvk_kbase_atom, jc) == 0 &&
     * one-atom-in-flight queue. Not set. */
 #define PANVK_KBASE_JD_REQ_PERMON ((uint32_t)1 << 7)
    /* Enable HW performance counters only around this atom, to save
-    * power otherwise. Not wired up: nothing reaches this file to say
-    * whether a performance-counter capture is active (that lives in
-    * panvk's own perf-counter path, not in panvk_gpu_queue). Left as
-    * an extension point -- see panvk_kbase_core_req_build() below. */
+    * power otherwise. Also what keeps the GPU timestamp counter running:
+    * without it a WRITE_VALUE SYSTEM_TIMESTAMP job stores a stale value.
+    * Set on the vertex/tiler/compute atom of every batch that holds a
+    * vkCmdWriteTimestamp2() (panvk_batch::timestamps). The performance
+    * counter capture path itself still doesn't use it. */
 #define PANVK_KBASE_JD_REQ_EXTERNAL_RESOURCES ((uint32_t)1 << 8)
    /* Atom's extres_list/nr_extres (see struct panvk_kbase_atom above)
     * carry external resources needing residency tracking. This is a
@@ -638,6 +639,7 @@ static bool
 panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
                            const struct panvk_kbase_inval *inval,
                            enum panvk_kbase_atom_kind kind,
+                           uint32_t extra_core_req,
                            enum panvk_kbase_atom_layout layout, uint64_t jc,
                            bool force_verify, bool quiet, int64_t timeout_ns,
                            bool *status_ok)
@@ -669,7 +671,11 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
                                   PANVK_KBASE_JD_REQ_ONLY_COMPUTE)
                                : (PANVK_KBASE_JD_REQ_CS |
                                   PANVK_KBASE_JD_REQ_T);
-                           
+
+   /* Requirements the caller adds on top of the job type, e.g. PERMON for a
+    * chain that reads the GPU timestamp counter. */
+   core_req |= extra_core_req;
+
    static uint32_t submit_seq;
    const uint64_t cookie =
       PANVK_KBASE_EVT_COOKIE |
@@ -957,8 +963,8 @@ panvk_kbase_null_job_probe(struct panvk_gpu_queue *queue,
    const struct panvk_kbase_inval inval = {.bo = cached ? bo : NULL};
    bool status_ok = false;
    bool ok = panvk_queue_jm_submit_atom(queue, &inval,
-                                        PANVK_KBASE_ATOM_VERTEX_TILER, layout,
-                                        bo->addr.dev, true, quiet,
+                                        PANVK_KBASE_ATOM_VERTEX_TILER, 0,
+                                        layout, bo->addr.dev, true, quiet,
                                         2000000000ll, &status_ok);
 
    if (!quiet)
@@ -1502,11 +1508,16 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
 
    if (batch->vtc_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
+      /* Without PERMON kbase leaves the GPU timestamp counter stopped, and a
+       * WRITE_VALUE SYSTEM_TIMESTAMP job stores a stale value. The fragment
+       * atom never reads the counter, so only this atom needs it. */
+      const uint32_t vtc_extra_core_req =
+         batch->timestamps ? PANVK_KBASE_JD_REQ_PERMON : 0;
       bool ok = panvk_queue_jm_submit_atom(
          queue, &inval, batch->vtc_is_compute ? PANVK_KBASE_ATOM_COMPUTE
          : PANVK_KBASE_ATOM_VERTEX_TILER,
-         panvk_kbase_atom_layout_get(queue), batch->vtc_jc.first_job, false,
-         false, 0, NULL);
+         vtc_extra_core_req, panvk_kbase_atom_layout_get(queue),
+         batch->vtc_jc.first_job, false, false, 0, NULL);
 
       /* Decode/abort-on-fault must NOT be skipped just because this atom
        * already failed -- that's exactly the case where the dump is
@@ -1559,7 +1570,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
    if (batch->frag_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
       bool ok = panvk_queue_jm_submit_atom(
-         queue, &inval, PANVK_KBASE_ATOM_FRAGMENT,
+         queue, &inval, PANVK_KBASE_ATOM_FRAGMENT, 0,
          panvk_kbase_atom_layout_get(queue), batch->frag_jc.first_job, false,
          false, 0, NULL);
 

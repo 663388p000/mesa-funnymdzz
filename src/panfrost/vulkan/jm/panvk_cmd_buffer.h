@@ -166,6 +166,11 @@ struct panvk_batch {
    struct pan_jc vtc_jc;
    struct pan_jc frag_jc;
    bool vtc_is_compute;
+   /* The vertex/tiler/compute chain holds WRITE_VALUE SYSTEM_TIMESTAMP jobs
+    * (vkCmdWriteTimestamp2()). kbase only runs the GPU timestamp counter for
+    * the duration of an atom that carries BASE_JD_REQ_PERMON, so the queue has
+    * to set it on that atom. */
+   bool timestamps;
    struct {
       struct pan_ptr desc;
       uint32_t desc_stride;

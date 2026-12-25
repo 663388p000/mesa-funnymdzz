@@ -3283,6 +3283,37 @@ launch_xfb_v9(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
+/* variableMultisampleRate: a render pass without attachments takes the sample
+ * count of its draws, and the draws of one pass may use different counts.
+ * The FBD and the tiler context of a batch have a single sample count, so a
+ * draw with another count closes the batch (its fragment job keeps the old
+ * count) and the next batch is laid out with the new one. With attachments
+ * the count is fixed by the attachments and nothing changes here.
+ * Secondary command buffers are replayed into the primary on JM, so they are
+ * covered as well. */
+static void
+v9_attachmentless_samples(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const uint32_t samples = MAX2(dyns->ms.rasterization_samples, 1);
+
+   if (render->bound_attachments || dyns->rs.rasterizer_discard_enable ||
+       samples == render->fb.nr_samples)
+      return;
+
+   if (cmdbuf->cur_batch && cmdbuf->cur_batch->fb.desc.gpu) {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+   }
+
+   render->fb.nr_samples = samples;
+
+   /* cmd_select_tile_size() picks the tile size for the new count. */
+   render->fb.layout.sample_count = 0;
+}
+
 static void
 panvk_cmd_draw_v9(struct panvk_cmd_buffer *cmdbuf,
                   struct panvk_draw_data *draw)
@@ -3304,6 +3335,8 @@ panvk_cmd_draw_v9(struct panvk_cmd_buffer *cmdbuf,
       return;
 
    assert(cmdbuf->cur_batch);
+
+   v9_attachmentless_samples(cmdbuf);
 
    /* Needs to be done before get_fs() is called because it depends on
     * fs.required being initialized. */
@@ -3570,6 +3603,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       cmdbuf->state.gfx.render.fb.needs_load = !resuming;
    }
 
+   state->render.active = true;
+
    if (!cmdbuf->cur_batch)
       panvk_per_arch(cmd_open_batch)(cmdbuf);
 }
@@ -3578,6 +3613,8 @@ VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdEndRendering)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   cmdbuf->state.gfx.render.active = false;
 
    if (!(cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT)) {
       const struct pan_fb_load *fb_load = &cmdbuf->state.gfx.render.fb.load;
