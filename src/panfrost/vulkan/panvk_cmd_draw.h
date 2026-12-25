@@ -435,6 +435,8 @@ void panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf);
 struct panvk_buffer;
 
 struct panvk_draw_info {
+   uint32_t draw_id;
+
    struct {
       uint64_t buffer_dev_addr;
       uint64_t buffer_size;
