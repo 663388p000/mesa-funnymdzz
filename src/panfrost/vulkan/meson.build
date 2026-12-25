@@ -9,11 +9,11 @@ panvk_entrypoints = custom_target(
   input : [vk_entrypoints_gen, vk_api_xml],
   output : ['panvk_entrypoints.h', 'panvk_entrypoints.c'],
   command : [
-    prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-    '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'panvk',
-    '--device-prefix', 'panvk_v9'
-    '--beta', with_vulkan_beta.to_string()
-  ],
+  prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'panvk',
+  '--device-prefix', 'panvk_v9',
+  '--beta', with_vulkan_beta.to_string()
+],
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
