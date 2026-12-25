@@ -9,11 +9,14 @@ panvk_entrypoints = custom_target(
   input : [vk_entrypoints_gen, vk_api_xml],
   output : ['panvk_entrypoints.h', 'panvk_entrypoints.c'],
   command : [
-  prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
-  '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'panvk',
-  '--device-prefix', 'panvk_v9',
-  '--beta', with_vulkan_beta.to_string()
-],
+    prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+    '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'panvk',
+    '--device-prefix', 'panvk_v6', '--device-prefix', 'panvk_v7',
+    '--device-prefix', 'panvk_v9', '--device-prefix', 'panvk_v10',
+    '--device-prefix', 'panvk_v12', '--device-prefix', 'panvk_v13',
+    '--device-prefix', 'panvk_v14',
+    '--beta', with_vulkan_beta.to_string()
+  ],
   depend_files : vk_entrypoints_gen_depend_files,
 )
 
@@ -68,19 +71,21 @@ panvk_deps = []
 panvk_flags = []
 panvk_per_arch_libs = []
 
-bifrost_archs = []
-bifrost_inc_dir = []
-bifrost_files = []
+bifrost_archs = [6, 7]
+bifrost_inc_dir = ['bifrost']
+bifrost_files = [
+  'bifrost/panvk_vX_meta_desc_copy.c',
+]
 
-valhall_archs = [9]
+valhall_archs = [9, 10]
 valhall_inc_dir = ['valhall']
 valhall_files = []
 
-fifthgen_archs = []
-fifthgen_inc_dir = []
+fifthgen_archs = [12, 13, 14]
+fifthgen_inc_dir = ['fifthgen']
 fifthgen_files = []
 
-jm_archs = [9]
+jm_archs = [6, 7, 9]
 jm_inc_dir = ['jm']
 jm_files = [
   'jm/panvk_vX_cmd_buffer.c',
@@ -101,9 +106,23 @@ jm_v9_files = [
   'jm/panvk_vX_cmd_xfb.c',
 ]
 
-csf_archs = []
-csf_inc_dir = []
-csf_files = []
+csf_archs = [10, 12, 13, 14]
+csf_inc_dir = ['csf']
+csf_files = [
+  'csf/panvk_vX_cmd_buffer.c',
+  'csf/panvk_vX_cmd_cond_render.c',
+  'csf/panvk_vX_cmd_dispatch.c',
+  'csf/panvk_vX_cmd_draw.c',
+  'csf/panvk_vX_cmd_event.c',
+  'csf/panvk_vX_cmd_xfb.c',
+  'csf/panvk_vX_cmd_query.c',
+  'csf/panvk_vX_cmd_precomp.c',
+  'csf/panvk_vX_event.c',
+  'csf/panvk_vX_exception_handler.c',
+  'csf/panvk_vX_gpu_queue.c',
+  'csf/panvk_vX_instr.c',
+  'csf/panvk_vX_utrace.c',
+]
 
 common_per_arch_files = [
   panvk_entrypoints[0],
@@ -131,7 +150,7 @@ common_per_arch_files = [
   sha1_h,
 ]
 
-foreach arch : [9]
+foreach arch : [6, 7, 9, 10, 12, 13, 14]
   per_arch_files = common_per_arch_files
   inc_panvk_per_arch = []
 
