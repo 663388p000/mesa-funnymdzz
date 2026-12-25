@@ -473,6 +473,7 @@ struct panvk_draw_info {
       uint64_t count_offset;
       uint32_t count_index;
    } indirect;
+enum mesa_prim prim;
 #define panvk_draw_info_index(__cmdbuf, __offset) {                            \
    .buffer_dev_addr = (__cmdbuf)->state.gfx.ib.dev_addr,                       \
    .buffer_size = (__cmdbuf)->state.gfx.ib.size,                               \
