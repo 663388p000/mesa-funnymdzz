@@ -33,10 +33,10 @@
  * struct base_jd_atom v3/64-byte, tanpa pre_dep antar-atom) -- BUKAN lagi
  * stub kosong. Untuk v9 sekarang juga sudah ada: CmdDrawIndirect* (argumen
  * dibaca balik di CPU saat batch disubmit, lihat struct
- * panvk_jm_indirect_fixup).
- * Belum ada: drawIndirectCount / multiDrawIndirect (tidak diiklankan di JM)
- * dan firstInstance != 0 pada indirect draw (drawIndirectFirstInstance =
- * false di v9). */
+ * panvk_jm_indirect_fixup), termasuk firstInstance != 0 (sysval base_instance
+ * dan offset atribut per-instance di-patch saat argumen sudah terbaca, lihat
+ * record_inst_attrib() dan jm_apply_indirect_draw(); drawIndirectFirstInstance
+ * = true di v9) serta multiDrawIndirect / drawIndirectCount. */
 #include "panvk_instance.h"
 #include "panvk_meta.h"
 #include "panvk_priv_bo.h"
@@ -104,6 +104,17 @@ struct panvk_draw_data {
       uint64_t attrib_bufs;
       uint64_t varying_bufs;
    } indirect_info;
+#if PAN_ARCH == 9
+   /* fillModeNonSolid: when what is drawn is not what the application
+    * recorded (VK_POLYGON_MODE_POINT / _LINE), the draw as recorded. The
+    * transform feedback and primitives generated queries count the primitives
+    * of that one. */
+   const struct panvk_draw_info *query_info;
+   /* An indexed draw in VK_POLYGON_MODE_LINE: the job is rewritten when the
+    * batch is submitted (PANVK_JM_POLY_DRAW), `poly` says how. */
+   bool poly_deferred;
+   struct panvk_jm_poly_draw poly;
+#endif
 };
 
 static bool
@@ -2819,7 +2830,11 @@ panvk_draw_prepare_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
                          ia->primitive_topology ==
                             VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
       .index_size = draw->info.index.index_size,
-      .restart = ia->primitive_restart_enable,
+      /* An indexed draw says whether its own indices restart (the expanded
+       * line list of a wireframe draw never does). */
+      .restart = draw->info.index.index_size
+                    ? draw->info.index.restart_enable
+                    : ia->primitive_restart_enable,
       .secondary = secondary_shader,
    };
 
@@ -2937,6 +2952,13 @@ panvk_draw_prepare_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
             .primitive_restart = prim.restart,
             .secondary_shader = prim.secondary,
             .index_buffer_dev_addr = draw->info.index.buffer_dev_addr,
+            /* Transform feedback / primitives generated queries count the
+             * primitives of this draw once its arguments are known. */
+            .query_mask = panvk_per_arch(jm_query_draw_mask)(cmdbuf),
+            .query_prim = draw->query_info ? draw->query_info->prim
+                                           : draw->info.prim,
+            .index_buffer = cmdbuf->state.gfx.ib.buffer,
+            .index_buffer_offset = cmdbuf->state.gfx.ib.offset,
          },
       };
       panvk_per_arch(jm_job_type_xor)(fixup.type_xor, MALI_JOB_TYPE_NULL,
@@ -2958,6 +2980,28 @@ panvk_draw_prepare_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
                shader_remapped_sysval_offset(
                   vs, sysval_offset(graphics, vs.base_instance)));
       }
+
+      util_dynarray_append(&batch->indirect_fixups, fixup);
+   }
+
+   if (draw->poly_deferred) {
+      /* The job is recorded as a real draw of the most indices the source can
+       * expand to; the queue expands the indices and fixes the count (or
+       * drops the job) when the batch is submitted. The predicate of
+       * conditional rendering is part of the fixup, as for an indirect
+       * draw. */
+      struct panvk_jm_indirect_fixup fixup = {
+         .kind = PANVK_JM_POLY_DRAW,
+         .job = ptr.cpu,
+         .enabled = true,
+         .cond = panvk_per_arch(jm_cond_render_ref)(cmdbuf),
+         .poly = draw->poly,
+      };
+      fixup.poly.draw_mode = prim.draw_mode;
+      fixup.poly.secondary_shader = prim.secondary;
+      fixup.poly.base_vertex = draw->info.vertex.base;
+      panvk_per_arch(jm_job_type_xor)(fixup.type_xor, MALI_JOB_TYPE_NULL,
+                                      MALI_JOB_TYPE_MALLOC_VERTEX);
 
       util_dynarray_append(&batch->indirect_fixups, fixup);
    }
@@ -3174,6 +3218,30 @@ panvk_per_arch(jm_apply_indirect_draw)(struct panvk_jm_indirect_fixup *f,
       a->desc->opaque[2] = a->base_offset + first_instance * a->stride;
    }
 
+   return true;
+}
+
+/* Finish a recorded wireframe draw (PANVK_JM_POLY_DRAW) once its indices have
+ * been expanded: the job was recorded for the largest possible number of
+ * indices, `index_count` is how many there really are. Everything else about
+ * the job (the index buffer, the instances, the sysvals) was final when it was
+ * recorded. */
+bool
+panvk_per_arch(jm_apply_poly_draw)(struct panvk_jm_indirect_fixup *f,
+                                   uint32_t index_count)
+{
+   assert(f->kind == PANVK_JM_POLY_DRAW);
+
+   if (!index_count)
+      return false;
+
+   const struct jm_prim_params prim = {
+      .draw_mode = f->poly.draw_mode,
+      .index_size = sizeof(uint32_t),
+      .secondary = f->poly.secondary_shader,
+   };
+
+   jm_pack_primitive(f->job, &prim, index_count, f->poly.base_vertex);
    return true;
 }
 
@@ -3400,13 +3468,280 @@ panvk_cmd_draw_v9(struct panvk_cmd_buffer *cmdbuf,
                      false, false, 0, 0, &draw->jobs.idvs, false);
 
       /* vkCmdDraw* is affected by conditional rendering. (An indirect draw
-       * carries the predicate in its own fixup.) */
-      if (!draw->info.indirect.buffer)
+       * or a wireframe draw whose indices are expanded at submit time carries
+       * the predicate in its own fixup.) */
+      if (!draw->info.indirect.buffer && !draw->poly_deferred)
          panvk_per_arch(jm_cond_render_track_job)(
             cmdbuf, draw->jobs.idvs.cpu, MALI_JOB_TYPE_MALLOC_VERTEX);
    }
 
+   /* The transform feedback / primitives generated queries that count this
+    * draw. After the transform feedback job above: the queue has to know what
+    * became of the capture. An indirect draw is counted through its own
+    * fixup, once its arguments have been read. */
+   if (!draw->info.indirect.buffer)
+      panvk_per_arch(jm_query_track_draw)(
+         cmdbuf, draw->query_info ? draw->query_info : &draw->info);
+
    clear_dirty_after_draw(cmdbuf);
+}
+
+/* fillModeNonSolid.
+ *
+ * The hardware has no polygon mode, so the triangles of a draw made with
+ * VK_POLYGON_MODE_POINT or VK_POLYGON_MODE_LINE are drawn again as what the
+ * mode makes of them:
+ *
+ *  - POINT: the same vertices, with the POINT_LIST topology. Nothing about the
+ *    counts changes, so an indirect draw works as well.
+ *  - LINE: the same vertices, with the LINE_LIST topology and an index buffer
+ *    that holds the edges of the triangles (a-b, b-c, c-a for a list; every
+ *    edge once for a strip or a fan). The edges of a non-indexed draw are
+ *    known right now. The indices of an indexed draw may still be written by
+ *    the GPU, so its edges are produced when the batch is submitted, like the
+ *    arguments of an indirect draw (see PANVK_JM_POLY_DRAW).
+ *
+ * What is drawn filled instead (with a warning, once): LINE draws that are
+ * indirect (their edge count isn't known when recording) and LINE draws while
+ * transform feedback is active (the capture goes by the vertices of the draw
+ * as recorded). Compared with the real thing the edges are line primitives:
+ * face culling is not applied (the hardware only culls triangles), nor is
+ * depth bias, and the provoking vertex of a flat varying and gl_PrimitiveID
+ * follow the line rules.
+ *
+ * The queries (primitives generated, transform feedback) still count the
+ * triangles of the draw as recorded: draw->query_info. */
+
+static void
+v9_fill_mode_unsupported(const char *what)
+{
+   static bool warned;
+
+   if (warned)
+      return;
+
+   warned = true;
+   mesa_logw("panvk: VK_POLYGON_MODE_LINE is not emulated for %s, such draws "
+             "are drawn filled",
+             what);
+}
+
+/* The topology is read from the dynamic graphics state all over the draw
+ * code. Set it for the duration of a draw, and make sure the state that is
+ * cached on it (the fragment shader state) is rebuilt for the next draw as
+ * well. */
+static void
+v9_set_topology(struct panvk_cmd_buffer *cmdbuf, VkPrimitiveTopology topology)
+{
+   struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
+
+   dyns->ia.primitive_topology = topology;
+   BITSET_SET(dyns->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+}
+
+static inline uint32_t
+v9_poly_read_index(const void *src, uint32_t size, uint32_t i)
+{
+   const uint8_t *p = (const uint8_t *)src + (size_t)i * size;
+
+   switch (size) {
+   case 1:
+      return *p;
+   case 2: {
+      uint16_t v;
+      memcpy(&v, p, sizeof(v));
+      return v;
+   }
+   default: {
+      uint32_t v;
+      memcpy(&v, p, sizeof(v));
+      return v;
+   }
+   }
+}
+
+uint32_t
+panvk_per_arch(jm_poly_expand_lines)(enum mesa_prim prim, const void *src,
+                                     uint32_t src_size, uint32_t count,
+                                     bool restart, uint32_t *dst)
+{
+   const uint32_t restart_index = src_size == 1   ? 0xffu
+                                  : src_size == 2 ? 0xffffu
+                                                  : 0xffffffffu;
+   uint32_t *out = dst;
+
+   /* The state of the primitive being assembled: how many of its vertices
+    * have been seen, and the first two of a list triangle / the last two of a
+    * strip / the hub and the last rim vertex of a fan. */
+   uint32_t n = 0, v0 = 0, v1 = 0;
+
+#define POLY_EDGE(a, b)                                                        \
+   do {                                                                        \
+      out[0] = (a);                                                            \
+      out[1] = (b);                                                            \
+      out += 2;                                                                \
+   } while (0)
+
+   for (uint32_t i = 0; i < count; i++) {
+      const uint32_t v = src ? v9_poly_read_index(src, src_size, i) : i;
+
+      if (restart && src && v == restart_index) {
+         n = 0;
+         continue;
+      }
+
+      if (n == 0) {
+         v0 = v;
+         n = 1;
+         continue;
+      }
+
+      if (n == 1) {
+         v1 = v;
+         n = 2;
+         continue;
+      }
+
+      switch (prim) {
+      case MESA_PRIM_TRIANGLES:
+         POLY_EDGE(v0, v1);
+         POLY_EDGE(v1, v);
+         POLY_EDGE(v, v0);
+         n = 0;
+         break;
+
+      case MESA_PRIM_TRIANGLE_STRIP:
+         /* The first triangle brings the edge of its first two vertices, each
+          * one after it two new edges: to the previous vertex and to the one
+          * before that. */
+         if (n == 2)
+            POLY_EDGE(v0, v1);
+         POLY_EDGE(v1, v);
+         POLY_EDGE(v0, v);
+         v0 = v1;
+         v1 = v;
+         n = 3;
+         break;
+
+      case MESA_PRIM_TRIANGLE_FAN:
+         /* Same, with the hub in place of the vertex before the previous. */
+         if (n == 2)
+            POLY_EDGE(v0, v1);
+         POLY_EDGE(v1, v);
+         POLY_EDGE(v0, v);
+         v1 = v;
+         n = 3;
+         break;
+
+      default:
+         UNREACHABLE("not a triangle topology");
+      }
+   }
+
+#undef POLY_EDGE
+
+   return out - dst;
+}
+
+static void
+panvk_cmd_draw_v9_fill_mode(struct panvk_cmd_buffer *cmdbuf,
+                            struct panvk_draw_data *draw)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
+   const VkPolygonMode mode = dyns->rs.polygon_mode;
+
+   /* Only triangles have a polygon mode, and the draws of the meta operations
+    * are always filled. Without a rasterizer there is nothing to draw but the
+    * transform feedback capture. */
+   if ((mode != VK_POLYGON_MODE_LINE && mode != VK_POLYGON_MODE_POINT) ||
+       gfx->vk_meta || dyns->rs.rasterizer_discard_enable ||
+       u_reduced_prim(draw->info.prim) != MESA_PRIM_TRIANGLES) {
+      panvk_cmd_draw_v9(cmdbuf, draw);
+      return;
+   }
+
+   const VkPrimitiveTopology topology = dyns->ia.primitive_topology;
+   const struct panvk_draw_info orig = draw->info;
+
+   if (mode == VK_POLYGON_MODE_POINT) {
+      draw->query_info = &orig;
+      draw->info.prim = MESA_PRIM_POINTS;
+
+      v9_set_topology(cmdbuf, VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
+      panvk_cmd_draw_v9(cmdbuf, draw);
+      v9_set_topology(cmdbuf, topology);
+      return;
+   }
+
+   /* VK_POLYGON_MODE_LINE */
+   const bool indexed = orig.index.index_size != 0;
+
+   if (draw->info.indirect.buffer) {
+      v9_fill_mode_unsupported("indirect draws");
+      panvk_cmd_draw_v9(cmdbuf, draw);
+      return;
+   }
+
+   if (gfx->xfb.enabled) {
+      v9_fill_mode_unsupported("draws that capture transform feedback");
+      panvk_cmd_draw_v9(cmdbuf, draw);
+      return;
+   }
+
+   /* Not even one triangle: nothing is drawn, nothing is counted. */
+   const uint64_t capacity =
+      panvk_jm_poly_line_capacity(orig.prim, orig.vertex.count);
+   if (!capacity)
+      return;
+
+   if (capacity > PANVK_JM_POLY_MAX_INDICES || (indexed && !gfx->ib.buffer)) {
+      v9_fill_mode_unsupported(indexed && !gfx->ib.buffer
+                                  ? "draws without an index buffer"
+                                  : "draws that large");
+      panvk_cmd_draw_v9(cmdbuf, draw);
+      return;
+   }
+
+   struct pan_ptr dst = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, capacity * sizeof(uint32_t), 64);
+   if (!dst.gpu)
+      return;
+
+   draw->query_info = &orig;
+   draw->info.prim = MESA_PRIM_LINES;
+   draw->info.index.buffer_dev_addr = dst.gpu;
+   draw->info.index.buffer_size = capacity * sizeof(uint32_t);
+   draw->info.index.index_size = sizeof(uint32_t);
+   draw->info.index.offset = 0;
+   draw->info.index.restart_enable = false;
+
+   if (indexed) {
+      draw->info.vertex.count = capacity;
+
+      draw->poly_deferred = true;
+      draw->poly = (struct panvk_jm_poly_draw){
+         .src_prim = orig.prim,
+         .src_buffer = gfx->ib.buffer,
+         .src_offset = gfx->ib.offset +
+                       (uint64_t)orig.index.offset * orig.index.index_size,
+         .src_index_size = orig.index.index_size,
+         .src_count = orig.vertex.count,
+         .restart = orig.index.restart_enable,
+         .dst = dst.cpu,
+         .dst_capacity = capacity,
+      };
+   } else {
+      /* The vertices are numbered 0, 1, 2, ..., and the job adds the first
+       * vertex (draw->info.vertex.base) to every index, as it did for the
+       * non-indexed draw. */
+      draw->info.vertex.count = panvk_per_arch(jm_poly_expand_lines)(
+         orig.prim, NULL, 0, orig.vertex.count, false, dst.cpu);
+   }
+
+   v9_set_topology(cmdbuf, VK_PRIMITIVE_TOPOLOGY_LINE_LIST);
+   panvk_cmd_draw_v9(cmdbuf, draw);
+   v9_set_topology(cmdbuf, topology);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3439,7 +3774,7 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
       .vertex_range = vertexCount,
    };
 
-   panvk_cmd_draw_v9(cmdbuf, &draw);
+   panvk_cmd_draw_v9_fill_mode(cmdbuf, &draw);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3468,7 +3803,7 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       .vertex_range = indexCount,
    };
 
-   panvk_cmd_draw_v9(cmdbuf, &draw);
+   panvk_cmd_draw_v9_fill_mode(cmdbuf, &draw);
 }
 
 static void
@@ -3525,7 +3860,7 @@ panvk_cmd_draw_indirect_v9(struct panvk_cmd_buffer *cmdbuf,
          draw.info.index.index_size = 0;
       }
 
-      panvk_cmd_draw_v9(cmdbuf, &draw);
+      panvk_cmd_draw_v9_fill_mode(cmdbuf, &draw);
    }
 }
 

@@ -63,7 +63,47 @@ enum panvk_jm_indirect_kind {
    /* vkCmdBeginTransformFeedbackEXT / vkCmdEndTransformFeedbackEXT. No job. */
    PANVK_JM_XFB_BEGIN,
    PANVK_JM_XFB_END,
+
+   /* Transform feedback and primitives generated queries
+    * (jm/panvk_vX_cmd_query.c). Nothing the GPU does is involved: how many
+    * primitives a draw produces follows from its topology and its counts, so
+    * the queue adds them up in the CPU copy of the query while it walks the
+    * fixups, and stores the result in the pool's memory. Reset and copy are
+    * CPU operations for such a pool too, so that everything touching it is in
+    * recording order. No job. */
+   PANVK_JM_QUERY_BEGIN,
+   PANVK_JM_QUERY_END,
+   PANVK_JM_QUERY_RESET,
+   PANVK_JM_QUERY_COPY,
+   /* A draw, as far as the active queries are concerned. */
+   PANVK_JM_QUERY_DRAW,
+
+   /* fillModeNonSolid: an indexed triangle draw in VK_POLYGON_MODE_LINE,
+    * recorded as the line-list draw of its edges. The edges can only be
+    * worked out once the index buffer is read back, so the queue expands the
+    * indices into the draw's private buffer and tells the job how many there
+    * are. */
+   PANVK_JM_POLY_DRAW,
 };
+
+/* The CPU counted queries a command buffer can have active at once, as
+ * indices into panvk_cmd_buffer::query_cpu.active and (as bits) the masks of
+ * the draw fixups. Only one query of each type can be active. */
+enum panvk_jm_cpu_query {
+   PANVK_JM_CPU_QUERY_PGQ, /* VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT */
+   PANVK_JM_CPU_QUERY_XFB, /* VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT */
+   PANVK_JM_CPU_QUERY_COUNT,
+};
+
+static inline enum panvk_jm_cpu_query
+panvk_jm_cpu_query_slot(VkQueryType type)
+{
+   return type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+             ? PANVK_JM_CPU_QUERY_XFB
+             : PANVK_JM_CPU_QUERY_PGQ;
+}
+
+struct panvk_query_pool;
 
 /* Where the predicate of vkCmdBeginConditionalRenderingEXT lives. buffer is
  * NULL for a job that isn't under conditional rendering. */
@@ -81,6 +121,32 @@ struct panvk_jm_inst_attrib {
    struct mali_attribute_packed *desc;
    uint32_t stride;
    uint32_t base_offset; /* ATTRIBUTE.Offset as recorded (firstInstance == 0) */
+};
+
+/* What the queue needs to expand the triangles of an indexed draw into the
+ * lines of VK_POLYGON_MODE_LINE (see PANVK_JM_POLY_DRAW). */
+struct panvk_jm_poly_draw {
+   /* The draw as the application recorded it: a triangle list, strip or fan
+    * of src_count indices of src_index_size bytes, starting at src_offset in
+    * src_buffer. A source without a buffer is non-indexed: the indices are
+    * 0, 1, 2, ... */
+   enum mesa_prim src_prim;
+   struct panvk_buffer *src_buffer;
+   uint64_t src_offset;
+   uint32_t src_index_size;
+   uint32_t src_count;
+   bool restart; /* the source uses primitive restart */
+
+   /* The 32-bit line list that replaces it. The job was recorded for
+    * dst_capacity indices, the most the source can expand to; the queue sets
+    * the real count when the batch is submitted. */
+   uint32_t *dst;
+   uint32_t dst_capacity;
+
+   /* What jm_pack_primitive() needs to rewrite the job's PRIMITIVE section. */
+   unsigned draw_mode;
+   bool secondary_shader;
+   int32_t base_vertex;
 };
 
 /* Valhall (PAN_ARCH >= 9) job-manager hardware has no way to read workgroup
@@ -133,6 +199,15 @@ struct panvk_jm_indirect_fixup {
          uint32_t *base_instance_sysval; /* NULL when the shader doesn't use it */
          uint32_t inst_attrib_count;
          struct panvk_jm_inst_attrib inst_attribs[MAX_VS_ATTRIBS];
+
+         /* The queries (bits of enum panvk_jm_cpu_query) that count this
+          * draw. Once the arguments are read back the queue counts its
+          * primitives as for a PANVK_JM_QUERY_DRAW, with the topology and the
+          * index buffer below. Each fixup is one view of the draw. */
+         uint8_t query_mask;
+         enum mesa_prim query_prim;
+         struct panvk_buffer *index_buffer; /* what index_buffer_dev_addr is */
+         uint64_t index_buffer_offset;
       } draw;
 
       /* PANVK_JM_JOB_XFB: the job captures into the bound buffers at the
@@ -151,6 +226,37 @@ struct panvk_jm_indirect_fixup {
             uint64_t offset;
          } counters[PANVK_MAX_XFB_BUFFERS];
       } xfb_ctl;
+
+      /* PANVK_JM_QUERY_BEGIN / END: `first` is the query.
+       * PANVK_JM_QUERY_RESET / COPY: queries first .. first + count - 1; the
+       * results of a copy go to dst + dst_offset + i * dst_stride. */
+      struct {
+         struct panvk_query_pool *pool;
+         uint32_t first;
+         uint32_t count;
+         struct panvk_buffer *dst;
+         uint64_t dst_offset;
+         uint64_t dst_stride;
+         VkQueryResultFlags flags;
+      } query;
+
+      /* PANVK_JM_QUERY_DRAW: a direct draw. */
+      struct {
+         uint8_t mask; /* bits of enum panvk_jm_cpu_query */
+         enum mesa_prim prim;
+         uint32_t vertex_count; /* vertices (indices) of one instance */
+         uint32_t instance_count;
+         uint32_t view_count;
+         /* An indexed draw with primitive restart: where its indices are, to
+          * find out where the primitives start over. index_size is 0 when the
+          * draw has no restart. */
+         struct panvk_buffer *index_buffer;
+         uint64_t index_offset; /* byte offset of the first index */
+         uint32_t index_size;
+      } query_draw;
+
+      /* PANVK_JM_POLY_DRAW */
+      struct panvk_jm_poly_draw poly;
    };
 };
 
@@ -242,6 +348,24 @@ struct panvk_cmd_buffer {
       uint32_t running[PANVK_MAX_XFB_BUFFERS];
    } xfb_cpu;
 
+   /* The CPU counted queries (PANVK_JM_QUERY_*) that are active, with what
+    * they have counted so far, as the queue tracks them while it resolves the
+    * fixups of this command buffer's batches. A query can span batches, but
+    * not command buffers (secondary command buffers are submitted on their
+    * own, nothing is inherited). Only touched at submit time. */
+   struct {
+      struct {
+         struct panvk_query_pool *pool; /* NULL: no such query is active */
+         uint32_t query;
+         uint64_t value[2]; /* primitives generated / written, needed */
+      } active[PANVK_JM_CPU_QUERY_COUNT];
+
+      /* Result of the last PANVK_JM_JOB_XFB fixup: did the draw's capture
+       * run? A PANVK_JM_QUERY_DRAW recorded right after it needs to know. */
+      bool xfb_draw_seen;
+      bool xfb_draw_ran;
+   } query_cpu;
+
    struct {
       struct panvk_cmd_graphics_state gfx;
       struct panvk_cmd_compute_state compute;
@@ -319,6 +443,42 @@ bool panvk_per_arch(jm_apply_indirect_dispatch)(
 bool panvk_per_arch(jm_apply_indirect_draw)(
    struct panvk_jm_indirect_fixup *fixup, const uint32_t *args);
 
+/* fillModeNonSolid (VK_POLYGON_MODE_LINE), jm/panvk_vX_cmd_draw.c. */
+
+/* The most indices (two per line) the edges of `count` indices of topology
+ * `prim` (a triangle list, strip or fan) can expand to: 6 per triangle of a
+ * list; a strip or fan adds two edges per vertex past the second, which stays
+ * below 4 indices per vertex however primitive restart splits it. */
+static inline uint64_t
+panvk_jm_poly_line_capacity(enum mesa_prim prim, uint32_t count)
+{
+   if (count < 3)
+      return 0;
+
+   return prim == MESA_PRIM_TRIANGLES ? (uint64_t)(count / 3) * 6
+                                      : (uint64_t)count * 4;
+}
+
+/* Draws that would expand to more indices than this (a 256 MiB buffer) are
+ * left filled. */
+#define PANVK_JM_POLY_MAX_INDICES (UINT32_C(1) << 26)
+
+/* Write the edges of the triangles that `count` indices (of `src_size` bytes
+ * each, or the sequence 0, 1, 2, ... when `src` is NULL) assemble into with
+ * topology `prim` to `dst`, as the indices of a line list. Primitive restart
+ * is honoured when `restart` is set. Returns the number of indices written,
+ * never more than panvk_jm_poly_line_capacity(prim, count). */
+uint32_t panvk_per_arch(jm_poly_expand_lines)(enum mesa_prim prim,
+                                              const void *src,
+                                              uint32_t src_size,
+                                              uint32_t count, bool restart,
+                                              uint32_t *dst);
+
+/* Rewrite the primitive of a PANVK_JM_POLY_DRAW job for `index_count`
+ * expanded indices. Returns false when there is nothing to draw. */
+bool panvk_per_arch(jm_apply_poly_draw)(struct panvk_jm_indirect_fixup *fixup,
+                                        uint32_t index_count);
+
 /* VK_EXT_conditional_rendering (jm/panvk_vX_cmd_cond_render.c). */
 
 /* Snapshot of the predicate a job recorded right now has to honour. */
@@ -336,6 +496,20 @@ panvk_per_arch(jm_cond_render_ref)(const struct panvk_cmd_buffer *cmdbuf)
  * when conditional rendering isn't active. */
 void panvk_per_arch(jm_cond_render_track_job)(struct panvk_cmd_buffer *cmdbuf,
                                               void *job, unsigned real_type);
+
+/* Transform feedback and primitives generated queries
+ * (jm/panvk_vX_cmd_query.c). */
+
+/* The CPU counted queries (bits of enum panvk_jm_cpu_query) that count a draw
+ * recorded right now. 0 for nearly every draw, and always for the draws of
+ * meta operations. */
+uint8_t panvk_per_arch(jm_query_draw_mask)(const struct panvk_cmd_buffer *cmdbuf);
+
+/* Record a direct draw for those queries, in the batch the draw is recorded
+ * in. Call it once per draw (not per view), after its transform feedback job.
+ * Nothing is recorded when no query counts the draw. */
+void panvk_per_arch(jm_query_track_draw)(struct panvk_cmd_buffer *cmdbuf,
+                                         const struct panvk_draw_info *draw);
 #endif
 
 #endif

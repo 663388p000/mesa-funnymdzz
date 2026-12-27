@@ -124,10 +124,44 @@
  * (event_code 0x4003, decoded elsewhere in this file to
  * BASE_JD_EVENT_JOB_INVALID) was unrelated: a stale pre_dep on an
  * already-fully-completed atom, removed in
- * panvk_queue_jm_submit_atom() below. Automatic slot routing (leaving
- * PANVK_KBASE_JD_REQ_JOB_SLOT unset, as this file still does) remains
- * the default, equally-real kbase behaviour and hasn't been shown to
- * need overriding on this device.
+ * panvk_queue_jm_submit_atom() below.
+ *
+ * A later look at that same symptom points at the atom *shape* rather than
+ * at the dependency (a reading, not something that was proven on the
+ * device): that revision still sent the v3 shape, which this kernel parses as
+ * v2, so the pre_dep bytes of a batch's second atom landed in core_req
+ * (atom id | EXTERNAL_RESOURCES, i.e. a nonsense requirement set), while the
+ * first atom, having no pre_dep, read as a dependency-only atom and
+ * "completed" at once. A DATA pre_dep in the right shape is what every kbase
+ * client sends; panvk_queue_jm_submit_pair() below uses one, behind a
+ * start-up probe, see IMPORTANT #3.
+ *
+ * IMPORTANT #3 -- submission policy, aligned with kmod/kbase_jm.c. That
+ * file is this tree's reference for how an atom is described to kbase: job
+ * slot picked from the slot's JS_FEATURES (compute|tiler for vertex/tiler
+ * work, fragment for fragment work) and requested with
+ * BASE_JD_REQ_JOB_SLOT, a dependency in pre_dep[0] (DATA), an explicit
+ * BASE_JD_PRIO_*, atom numbers wrapping 255 -> 1. Its atom *shape* is the
+ * v3 one, which this kernel does not execute (see above), so its submit
+ * function can't simply be called from here. This file keeps the shape it
+ * detects at run time and takes the policy instead, every non-default piece
+ * of it validated by a NULL-job probe first and dropped if the kernel
+ * doesn't take it (panvk_kbase_policy_resolve()):
+ *
+ *   PANVK_KBASE_JOB_SLOT=auto|features   (default: features)
+ *      Slot per atom kind from the JS_FEATURES table kbase_kmod caches at
+ *      device creation. On a G57 that is JS0 = fragment, JS1 = vertex/tiler/
+ *      compute, the same routing the kernel's automatic mode produces.
+ *   PANVK_KBASE_PIPELINE=0|1             (default: 1)
+ *      A batch's fragment atom is submitted right behind its vertex/tiler
+ *      atom with a DATA dependency on it, and the CPU waits once for both,
+ *      instead of waking up between the two atoms.
+ *   PANVK_KBASE_PRIO=low|medium|high|realtime   (default: medium)
+ *      BASE_JD_PRIO_* written into every atom. The kernel may clamp it.
+ *
+ * Both of the first two are off while PANVK_DEBUG=trace/sync or
+ * PANVK_KBASE_VERIFY are on, so those keep their one-atom-at-a-time
+ * behaviour.
  *
  *   - KBASE_IOCTL_VERSION_CHECK   = _IOWR(0x80, 0, {u16 major, u16 minor})
  *   - KBASE_IOCTL_JOB_SUBMIT      = _IOW (0x80, 2, {u64 addr, u32 nr_atoms, u32 stride})
@@ -157,6 +191,12 @@
 
 #include "decode.h"
 
+/* Only the JS_FEATURES bit names and KBASE_JM_MAX_JOB_SLOTS are used from
+ * here (job-slot selection mirrors kbase_jm_pick_slot()); this header is
+ * plain declarations and doesn't pull any kernel uAPI header in, so it
+ * can't cause the collisions described above. */
+#include "kmod/kbase_jm.h"
+
 #include "panvk_buffer.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_device_memory.h"
@@ -168,6 +208,7 @@
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
+#include "panvk_query_pool.h"
 #include "panvk_queue.h"
 
 #include "vk_framebuffer.h"
@@ -212,8 +253,10 @@ struct panvk_kbase_atom {
    uint8_t prio;                             /* offset 41 */
    uint8_t device_nr;                        /* offset 42 */
    /* Job slot to use when PANVK_KBASE_JD_REQ_JOB_SLOT is set. Left at 0
-    * (automatic routing): a vertex+tiler (CS|T) atom and a fragment (FS)
-    * atom are routed by core_req alone. */
+    * (automatic routing, a vertex+tiler (CS|T) atom and a fragment (FS) atom
+    * are routed by core_req alone) unless the submission policy picked a
+    * slot for this atom kind from JS_FEATURES -- see
+    * panvk_kbase_policy_resolve(). */
    uint8_t jobslot;                          /* offset 43 */
    uint32_t core_req;                        /* offset 44 */
    /* v2 ends here with padding[8] (56 bytes); the extra 8 bytes bring the
@@ -229,9 +272,10 @@ _Static_assert(offsetof(struct panvk_kbase_atom, jc) == 0 &&
 
 /* Request the atom be executed on a specific job slot (the `jobslot`
  * field above), instead of letting the kernel's scheduler pick one
- * from core_req alone. Not currently set by this file -- see the
- * correction note on `jobslot` above for why -- kept defined for when
- * it's needed. */
+ * from core_req alone. Set by panvk_kbase_atom_fill() only when the
+ * submission policy resolved a slot for the atom kind (JS_FEATURES based,
+ * the way kbase_jm_atom_submit() in kmod/kbase_jm.c does, and only after a
+ * NULL-job probe showed this kernel executes such atoms). */
 #define PANVK_KBASE_JD_REQ_JOB_SLOT ((uint32_t)1 << 17)
 
 
@@ -368,11 +412,13 @@ _Static_assert(offsetof(struct panvk_kbase_atom, jc) == 0 &&
     * the HW's normal inter-job cache maintenance to actually run.
     * (Separate mechanism from the CPU-side
     * pan_kmod_flush_bo_map_syncs() calls elsewhere in this file, which
-    * manage CPU/GPU mapping coherency, not the GPU's own L2.) Bit 17
-    * and above are unused/reserved in base_jd_core_req -- see
-    * BASEP_JD_REQ_RESERVED in the real UAPI header -- which is also
-    * why the old per-atom "jobslot" hack in IMPORTANT #2 above was
-    * always a no-op: there was never a bit there to read. */
+    * manage CPU/GPU mapping coherency, not the GPU's own L2.)
+    *
+    * Bit 17 is BASE_JD_REQ_JOB_SLOT (PANVK_KBASE_JD_REQ_JOB_SLOT below,
+    * mali_base_jm_kernel.h in this tree; see the CORRECTION in the header
+    * comment). It is only ever added by panvk_kbase_atom_fill() when the
+    * submission policy (panvk_kbase_policy_resolve()) has validated explicit
+    * job slots on this kernel. Bits 18 and up are reserved. */
 
 /* Mask of the bits that select the atom's *type*; dependency-only
  * atoms are still allowed to carry the rest of core_req around them. */
@@ -382,6 +428,9 @@ _Static_assert(offsetof(struct panvk_kbase_atom, jc) == 0 &&
     PANVK_KBASE_JD_REQ_SOFT_JOB | PANVK_KBASE_JD_REQ_ONLY_COMPUTE)
 
 #define PANVK_KBASE_JD_PRIO_MEDIUM 0
+#define PANVK_KBASE_JD_PRIO_HIGH 1
+#define PANVK_KBASE_JD_PRIO_LOW 2
+#define PANVK_KBASE_JD_PRIO_REALTIME 3
 
 /* struct base_jd_event_v2, byte-for-byte: 24 bytes. */
 struct panvk_kbase_event_v2 {
@@ -440,15 +489,26 @@ union panvk_kbase_atom_u {
 _Static_assert(sizeof(union panvk_kbase_atom_u) == 64,
                "JOB_SUBMIT stride on this kernel is 64");
 
+/* Same atom, same fields as kbase_jm_atom_submit() in kmod/kbase_jm.c builds
+ * (core_req, atom_number, prio, jobslot + BASE_JD_REQ_JOB_SLOT, pre_dep[0] as
+ * a DATA dependency) -- but in whichever of the two shapes the kernel really
+ * executes, see the top of this file.
+ *
+ *   jobslot  < 0: leave the slot to the kernel scheduler (jobslot stays 0 and
+ *                 BASE_JD_REQ_JOB_SLOT stays clear: the shape this queue has
+ *                 always used)
+ *   dep_atom != 0: pre_dep[0] = DATA dependency on that atom number */
 static void
 panvk_kbase_atom_fill(union panvk_kbase_atom_u *out,
                       enum panvk_kbase_atom_layout layout, uint64_t jc,
-                      uint64_t cookie, uint32_t core_req, uint8_t atom_number)
+                      uint64_t cookie, uint32_t core_req, uint8_t atom_number,
+                      uint8_t prio, int jobslot, uint8_t dep_atom)
 {
    memset(out, 0, sizeof(*out));
 
-   /* pre_dep[] stays zeroed in both shapes (the queue is synchronous, no atom
-    * ever depends on another), .jobslot stays 0 (automatic routing). */
+   if (jobslot >= 0)
+      core_req |= PANVK_KBASE_JD_REQ_JOB_SLOT;
+
    if (layout == PANVK_KBASE_ATOM_LAYOUT_V3) {
       out->v3.seq_nr = atom_number;
       out->v3.jc = jc;
@@ -456,14 +516,26 @@ panvk_kbase_atom_fill(union panvk_kbase_atom_u *out,
       out->v3.udata[1] = jc;
       out->v3.core_req = core_req;
       out->v3.atom_number = atom_number;
-      out->v3.prio = PANVK_KBASE_JD_PRIO_MEDIUM;
+      out->v3.prio = prio;
+      if (jobslot >= 0)
+         out->v3.jobslot = (uint8_t)jobslot;
+      if (dep_atom) {
+         out->v3.pre_dep[0].atom_id = dep_atom;
+         out->v3.pre_dep[0].dependency_type = PANVK_KBASE_DEP_TYPE_DATA;
+      }
    } else {
       out->v2.jc = jc;
       out->v2.udata[0] = cookie;
       out->v2.udata[1] = jc;
       out->v2.core_req = core_req;
       out->v2.atom_number = atom_number;
-      out->v2.prio = PANVK_KBASE_JD_PRIO_MEDIUM;
+      out->v2.prio = prio;
+      if (jobslot >= 0)
+         out->v2.jobslot = (uint8_t)jobslot;
+      if (dep_atom) {
+         out->v2.pre_dep[0].atom_id = dep_atom;
+         out->v2.pre_dep[0].dependency_type = PANVK_KBASE_DEP_TYPE_DATA;
+      }
    }
 }
 
@@ -622,6 +694,55 @@ panvk_kbase_exception_name(uint32_t code)
    }
 }
 
+/* The core_req bits that name an atom's job type; the same three sets
+ * kbase_jm_core_req_for_kind() in kmod/kbase_jm.c uses. */
+static uint32_t
+panvk_kbase_core_req_for_kind(enum panvk_kbase_atom_kind kind)
+{
+   switch (kind) {
+   case PANVK_KBASE_ATOM_FRAGMENT:
+      return PANVK_KBASE_JD_REQ_FS;
+   case PANVK_KBASE_ATOM_COMPUTE:
+      return PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_ONLY_COMPUTE;
+   case PANVK_KBASE_ATOM_VERTEX_TILER:
+      break;
+   }
+   return PANVK_KBASE_JD_REQ_CS | PANVK_KBASE_JD_REQ_T;
+}
+
+/* One counter for every atom this process submits, so two atoms that are in
+ * flight at the same time can never carry the same cookie. */
+static uint64_t
+panvk_kbase_next_cookie(void)
+{
+   static uint32_t submit_seq;
+   return PANVK_KBASE_EVT_COOKIE |
+          (uint64_t)__atomic_add_fetch(&submit_seq, 1, __ATOMIC_RELAXED);
+}
+
+/* Nothing of ours is in flight when a submission starts, so any event that
+ * is waiting on the fd belongs to nothing we are about to submit: reading it
+ * as "our" completion would make every later submission consume the previous
+ * atom's event. Drain and report it. */
+static void
+panvk_kbase_drain_stale_events(int fd)
+{
+   for (;;) {
+      struct pollfd stale_pfd = {.fd = fd, .events = POLLIN};
+      if (poll(&stale_pfd, 1, 0) <= 0 || !(stale_pfd.revents & POLLIN))
+         break;
+
+      struct panvk_kbase_event_v2 stale;
+      if (read(fd, &stale, sizeof(stale)) != (ssize_t)sizeof(stale))
+         break;
+
+      mesa_logw("panvk: discarding stale kbase event before submit: "
+                "code=0x%x atom=%u udata=0x%" PRIx64 ",0x%" PRIx64,
+                stale.event_code, stale.atom_number, stale.udata[0],
+                stale.udata[1]);
+   }
+}
+
 /* Submit a single job chain as one kbase JM atom and block until it has
  * completed or the wait times out. Called once per batch per atom kind
  * (vertex/tiler, then fragment), always waiting out the previous atom
@@ -639,7 +760,7 @@ static bool
 panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
                            const struct panvk_kbase_inval *inval,
                            enum panvk_kbase_atom_kind kind,
-                           uint32_t extra_core_req,
+                           uint32_t extra_core_req, int jobslot,
                            enum panvk_kbase_atom_layout layout, uint64_t jc,
                            bool force_verify, bool quiet, int64_t timeout_ns,
                            bool *status_ok)
@@ -651,38 +772,30 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       *status_ok = false;
 
    /* Atom numbers are a u8 (BASE_JD_ATOM_COUNT == 256) and 0 is reserved
-    * to mean "no dependency" in pre_dep, so cycle through 1..255. Since
-    * this queue only ever has one atom in flight, there's no risk of
-    * colliding with an atom that's still outstanding. */
+    * to mean "no dependency" in pre_dep, so cycle through 1..255. Whatever
+    * is in flight (nothing here; at most a batch's two atoms in
+    * panvk_queue_jm_submit_pair()) was submitted after the previous 255
+    * atoms had all been awaited, so there is no risk of colliding with an
+    * atom that's still outstanding. */
    uint8_t atom_number = queue->jm_last_atom + 1;
    if (atom_number == 0)
       atom_number = 1;
 
    /* Which job slot this atom lands on (JS0 = fragment, JS1/JS2 =
-    * vertex/tiler/compute) is left to the kernel job scheduler's
-    * automatic routing, made from these two requirement bits alone --
-    * this file doesn't request a specific slot (PANVK_KBASE_JD_REQ_JOB_SLOT
-    * stays unset; see the correction note on the `jobslot` struct
-    * field above for why that's a choice, not an ABI limitation). */
-   uint32_t core_req = kind == PANVK_KBASE_ATOM_FRAGMENT
-                          ? PANVK_KBASE_JD_REQ_FS
-                          : kind == PANVK_KBASE_ATOM_COMPUTE
-                               ? (PANVK_KBASE_JD_REQ_CS |
-                                  PANVK_KBASE_JD_REQ_ONLY_COMPUTE)
-                               : (PANVK_KBASE_JD_REQ_CS |
-                                  PANVK_KBASE_JD_REQ_T);
+    * vertex/tiler/compute) is either left to the kernel job scheduler's
+    * automatic routing, made from the job-type requirement bits alone
+    * (jobslot < 0), or requested explicitly (jobslot >= 0, chosen from
+    * JS_FEATURES by panvk_kbase_policy_resolve()). Requirements the caller
+    * adds on top of the job type, e.g. PERMON for a chain that reads the GPU
+    * timestamp counter, are OR'ed in. */
+   const uint32_t core_req =
+      panvk_kbase_core_req_for_kind(kind) | extra_core_req;
 
-   /* Requirements the caller adds on top of the job type, e.g. PERMON for a
-    * chain that reads the GPU timestamp counter. */
-   core_req |= extra_core_req;
-
-   static uint32_t submit_seq;
-   const uint64_t cookie =
-      PANVK_KBASE_EVT_COOKIE |
-      (uint64_t)__atomic_add_fetch(&submit_seq, 1, __ATOMIC_RELAXED);
+   const uint64_t cookie = panvk_kbase_next_cookie();
 
    union panvk_kbase_atom_u atom;
-   panvk_kbase_atom_fill(&atom, layout, jc, cookie, core_req, atom_number);
+   panvk_kbase_atom_fill(&atom, layout, jc, cookie, core_req, atom_number,
+                         queue->jm_policy.prio, jobslot, 0);
 
    /* CORRECTION -- an earlier revision of this function set
     * atom.pre_dep[0] here, pointing at queue->jm_last_atom whenever
@@ -715,7 +828,12 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
     * is already fully established by this function's own blocking
     * wait, host-side, before the next atom is even constructed -- so
     * dropping it costs nothing and removes the one field that
-    * differed between an atom that succeeded and one that didn't. */
+    * differed between an atom that succeeded and one that didn't.
+    *
+    * (See IMPORTANT #3 at the top of the file: that 0x4003 may well have
+    * been the atom shape and not the dependency. This function still
+    * submits exactly one atom with no dependency, the path that is known to
+    * work; the dependency-carrying path is panvk_queue_jm_submit_pair().) */
 
    struct panvk_kbase_job_submit submit = {
       .addr = (uintptr_t)&atom,
@@ -723,24 +841,9 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
       .stride = sizeof(atom), /* == 64, see the struct definition */
    };
 
-   /* This queue is fully synchronous, so there must be no event waiting on
-    * the fd at this point. If there is one, it belongs to nothing we are
-    * about to submit: reading it as "our" completion would make every later
-    * submission consume the previous atom's event. Drain and report it. */
-   for (;;) {
-      struct pollfd stale_pfd = {.fd = fd, .events = POLLIN};
-      if (poll(&stale_pfd, 1, 0) <= 0 || !(stale_pfd.revents & POLLIN))
-         break;
-
-      struct panvk_kbase_event_v2 stale;
-      if (read(fd, &stale, sizeof(stale)) != (ssize_t)sizeof(stale))
-         break;
-
-      mesa_logw("panvk: discarding stale kbase event before submit: "
-                "code=0x%x atom=%u udata=0x%" PRIx64 ",0x%" PRIx64,
-                stale.event_code, stale.atom_number, stale.udata[0],
-                stale.udata[1]);
-   }
+   /* Nothing of ours is in flight here, so there must be no event waiting on
+    * the fd at this point. */
+   panvk_kbase_drain_stale_events(fd);
 
    if (ioctl(fd, PANVK_KBASE_IOCTL_JOB_SUBMIT, &submit)) {
       mesa_loge("panvk: KBASE_IOCTL_JOB_SUBMIT failed: %s", strerror(errno));
@@ -904,6 +1007,224 @@ panvk_queue_jm_submit_atom(struct panvk_gpu_queue *queue,
 }
 
 /* ------------------------------------------------------------------------
+ * Two atoms, one wait: a batch's vertex/tiler atom followed by its fragment
+ * atom, which carries a DATA dependency on it.
+ *
+ * panvk_queue_jm_submit_atom() wakes the CPU up between the two atoms of a
+ * batch only to submit the second one straight away. Here both are handed to
+ * the kernel back to back -- the kernel starts the fragment atom as soon as
+ * the vertex/tiler one has completed, which is what pre_dep is for and what
+ * the Arm userspace driver does -- and the CPU waits once, for both events.
+ * The batch is still fully awaited before the next one is built, so the CPU
+ * fixups that read GPU-written indirect arguments / XFB counters at submit
+ * time (panvk_jm_resolve_indirect() and friends) see exactly what they saw
+ * before.
+ *
+ * Events are matched to atoms by their udata cookie only (an unattributed
+ * event can't be told apart here); the start-up probe that enables this path
+ * checks that the kernel echoes the cookie and honours the dependency.
+ * ---------------------------------------------------------------------- */
+
+/* An atom that has been handed to the kernel and whose completion event has
+ * not been read yet. */
+struct panvk_kbase_pending {
+   uint64_t cookie;
+   uint64_t jc;
+   uint8_t atom_number;
+   bool done;
+   bool ok;
+};
+
+/* Hand one atom to the kernel without waiting for it: build it in the
+ * detected shape, route it (jobslot < 0: let the kernel pick), give it an
+ * optional DATA dependency on `dep_atom` and JOB_SUBMIT it. */
+static bool
+panvk_kbase_post_atom(struct panvk_gpu_queue *queue,
+                      enum panvk_kbase_atom_layout layout,
+                      enum panvk_kbase_atom_kind kind, uint32_t extra_core_req,
+                      int jobslot, uint64_t jc, uint8_t dep_atom,
+                      struct panvk_kbase_pending *out)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   int fd = dev->kmod.dev->fd;
+
+   uint8_t atom_number = queue->jm_last_atom + 1;
+   if (atom_number == 0)
+      atom_number = 1;
+
+   const uint64_t cookie = panvk_kbase_next_cookie();
+
+   union panvk_kbase_atom_u atom;
+   panvk_kbase_atom_fill(&atom, layout, jc, cookie,
+                         panvk_kbase_core_req_for_kind(kind) | extra_core_req,
+                         atom_number, queue->jm_policy.prio, jobslot,
+                         dep_atom);
+
+   struct panvk_kbase_job_submit submit = {
+      .addr = (uintptr_t)&atom,
+      .nr_atoms = 1,
+      .stride = sizeof(atom), /* == 64, see the struct definition */
+   };
+
+   if (ioctl(fd, PANVK_KBASE_IOCTL_JOB_SUBMIT, &submit)) {
+      mesa_loge("panvk: KBASE_IOCTL_JOB_SUBMIT failed: %s", strerror(errno));
+      return false;
+   }
+
+   queue->jm_last_atom = atom_number;
+
+   *out = (struct panvk_kbase_pending){
+      .cookie = cookie,
+      .jc = jc,
+      .atom_number = atom_number,
+   };
+   return true;
+}
+
+/* Read completion events until every atom in pend[0..count) has had its own.
+ * Bounded by one absolute deadline for the whole wait. Returns true when all
+ * of them completed with DONE; pend[i].ok says how each one ended. */
+static bool
+panvk_kbase_wait_pending(struct panvk_gpu_queue *queue,
+                         struct panvk_kbase_pending *pend, unsigned count,
+                         int64_t timeout_ns)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   int fd = dev->kmod.dev->fd;
+
+   int64_t deadline_ns =
+      os_time_get_nano() +
+      (timeout_ns > 0 ? timeout_ns : panvk_kbase_atom_timeout_ns());
+
+   unsigned outstanding = 0;
+   for (unsigned i = 0; i < count; i++) {
+      if (!pend[i].done)
+         outstanding++;
+   }
+
+   bool all_ok = true;
+
+   while (outstanding) {
+      int64_t remaining_ns = deadline_ns - os_time_get_nano();
+      if (remaining_ns <= 0) {
+         for (unsigned i = 0; i < count; i++) {
+            if (pend[i].done)
+               continue;
+            mesa_loge("panvk: timed out waiting for kbase JM atom %u (job "
+                      "chain 0x%" PRIx64 ") to complete -- device is either "
+                      "stuck or its watchdog didn't fire; treating this "
+                      "queue as lost instead of hanging forever",
+                      pend[i].atom_number, pend[i].jc);
+         }
+         return false;
+      }
+
+      struct pollfd pfd = {.fd = fd, .events = POLLIN};
+      int pret = poll(&pfd, 1, (int)(remaining_ns / 1000000));
+      if (pret < 0) {
+         if (errno == EINTR)
+            continue;
+         mesa_loge("panvk: poll() on kbase fd failed: %s", strerror(errno));
+         return false;
+      }
+      if (pret == 0)
+         continue;
+
+      struct panvk_kbase_event_v2 evt;
+      ssize_t n = read(fd, &evt, sizeof(evt));
+      if (n < 0) {
+         if (errno == EINTR || errno == EAGAIN)
+            continue;
+         mesa_loge("panvk: read() on kbase fd failed: %s", strerror(errno));
+         return false;
+      }
+      if (n == 0 || (size_t)n < sizeof(evt))
+         continue;
+
+      unsigned i;
+      for (i = 0; i < count; i++) {
+         if (!pend[i].done && evt.udata[0] == pend[i].cookie)
+            break;
+      }
+      if (i == count) {
+         mesa_logw("panvk: ignoring kbase event that carries another cookie "
+                   "(code=0x%x atom=%u udata=0x%" PRIx64 ",0x%" PRIx64 ")",
+                   evt.event_code, evt.atom_number, evt.udata[0],
+                   evt.udata[1]);
+         continue;
+      }
+
+      pend[i].done = true;
+      pend[i].ok = evt.event_code == PANVK_KBASE_JD_EVENT_DONE;
+      outstanding--;
+
+      if (!pend[i].ok) {
+         all_ok = false;
+         mesa_loge("panvk: kbase JM atom %u (job chain 0x%" PRIx64
+                   ") reported failure (event_code 0x%x: %s)",
+                   pend[i].atom_number, pend[i].jc, evt.event_code,
+                   panvk_kbase_exception_name(evt.event_code));
+
+         /* The kernel completes everything that depends on a failed atom
+          * with the same failure, so the other event(s) are on their way;
+          * don't sit out the whole timeout for them. */
+         int64_t grace_ns = os_time_get_nano() + 250000000ll;
+         if (grace_ns < deadline_ns)
+            deadline_ns = grace_ns;
+      }
+   }
+
+   return all_ok;
+}
+
+struct panvk_kbase_pair_result {
+   bool a_ok;     /* the first atom completed with DONE */
+   bool b_posted; /* the second atom reached the kernel */
+   bool b_ok;     /* ... and completed with DONE */
+};
+
+/* Submit atom A, then atom B with a DATA dependency on A, then wait for both.
+ * Returns true when both completed with DONE. When B was refused by the
+ * kernel at submit time (b_posted == false) A has been awaited on its own and
+ * the caller is expected to submit B the old way. */
+static bool
+panvk_queue_jm_submit_pair(struct panvk_gpu_queue *queue,
+                           enum panvk_kbase_atom_layout layout,
+                           enum panvk_kbase_atom_kind kind_a,
+                           uint32_t extra_core_req_a, int jobslot_a,
+                           uint64_t jc_a, enum panvk_kbase_atom_kind kind_b,
+                           uint32_t extra_core_req_b, int jobslot_b,
+                           uint64_t jc_b, int64_t timeout_ns,
+                           struct panvk_kbase_pair_result *res)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+   *res = (struct panvk_kbase_pair_result){0};
+
+   panvk_kbase_drain_stale_events(dev->kmod.dev->fd);
+
+   struct panvk_kbase_pending pend[2] = {0};
+
+   if (!panvk_kbase_post_atom(queue, layout, kind_a, extra_core_req_a,
+                              jobslot_a, jc_a, 0, &pend[0]))
+      return false;
+
+   if (!panvk_kbase_post_atom(queue, layout, kind_b, extra_core_req_b,
+                              jobslot_b, jc_b, pend[0].atom_number, &pend[1])) {
+      /* A is already queued: reap it so its event doesn't linger on the fd. */
+      res->a_ok = panvk_kbase_wait_pending(queue, &pend[0], 1, timeout_ns);
+      return false;
+   }
+
+   res->b_posted = true;
+
+   const bool ok = panvk_kbase_wait_pending(queue, pend, 2, timeout_ns);
+   res->a_ok = pend[0].ok;
+   res->b_ok = pend[1].ok;
+   return ok;
+}
+
+/* ------------------------------------------------------------------------
  * Self-test: submit a NULL job through exactly the path real work takes and
  * check that the job manager marks it DONE. Splits the possible failures:
  *  - uncached buffer fails         -> the atom/submission path is broken
@@ -963,7 +1284,7 @@ panvk_kbase_null_job_probe(struct panvk_gpu_queue *queue,
    const struct panvk_kbase_inval inval = {.bo = cached ? bo : NULL};
    bool status_ok = false;
    bool ok = panvk_queue_jm_submit_atom(queue, &inval,
-                                        PANVK_KBASE_ATOM_VERTEX_TILER, 0,
+                                        PANVK_KBASE_ATOM_VERTEX_TILER, 0, -1,
                                         layout, bo->addr.dev, true, quiet,
                                         2000000000ll, &status_ok);
 
@@ -1047,6 +1368,254 @@ panvk_kbase_atom_layout_get(struct panvk_gpu_queue *queue)
                 panvk_kbase_layout_name(layout), forced ? " [forced]" : "");
 
    return layout;
+}
+
+/* ------------------------------------------------------------------------
+ * Submission policy: job slots, VT -> FS dependency, priority. IMPORTANT #3
+ * at the top of the file says what each piece is; the code here decides which
+ * of them this kernel takes.
+ * ---------------------------------------------------------------------- */
+
+_Static_assert(PANVK_KBASE_ATOM_COMPUTE == 2,
+               "panvk_gpu_queue::jm_policy.slot[] has one entry per atom kind");
+
+/* The JS_FEATURES bits a slot has to advertise for an atom of this kind; the
+ * same sets kbase_jm_required_js_features() in kmod/kbase_jm.c asks for. */
+static uint32_t
+panvk_kbase_required_js_features(enum panvk_kbase_atom_kind kind)
+{
+   switch (kind) {
+   case PANVK_KBASE_ATOM_FRAGMENT:
+      return KBASE_JM_JSn_FEATURE_FRAGMENT;
+   case PANVK_KBASE_ATOM_COMPUTE:
+      return KBASE_JM_JSn_FEATURE_COMPUTE;
+   case PANVK_KBASE_ATOM_VERTEX_TILER:
+      break;
+   }
+   return KBASE_JM_JSn_FEATURE_COMPUTE | KBASE_JM_JSn_FEATURE_TILER;
+}
+
+/* First slot whose JS_FEATURES cover `kind` (kbase_jm_pick_slot() in
+ * kmod/kbase_jm.c), read from the table kbase_kmod cached at device
+ * creation, or -1. */
+static int
+panvk_kbase_pick_slot(const struct panvk_device *dev,
+                      enum panvk_kbase_atom_kind kind)
+{
+   uint32_t count = 0;
+   uint8_t ids[KBASE_JM_MAX_JOB_SLOTS];
+   uint32_t features[KBASE_JM_MAX_JOB_SLOTS];
+
+   if (!kbase_kmod_get_jm_job_slots(dev->kmod.dev, &count, ids, features) ||
+       count > KBASE_JM_MAX_JOB_SLOTS)
+      return -1;
+
+   const uint32_t required = panvk_kbase_required_js_features(kind);
+   for (uint32_t i = 0; i < count; i++) {
+      if ((features[i] & required) == required)
+         return ids[i];
+   }
+
+   return -1;
+}
+
+/* Run NULL jobs through the exact submission shape under test and report
+ * whether the kernel executed them: atom A (kind_a on slot_a, slot < 0 = the
+ * kernel's own routing) and, when `pair`, atom B (kind_b on slot_b) with a
+ * DATA dependency on A, submitted back to back and awaited together. A
+ * verdict needs both the completion events (matched by cookie) and every job
+ * header showing DONE, so an atom that was taken for a dependency-only one
+ * doesn't pass. An uncached buffer keeps CPU cache maintenance out of it. */
+static bool
+panvk_kbase_policy_probe(struct panvk_gpu_queue *queue,
+                         enum panvk_kbase_atom_layout layout,
+                         enum panvk_kbase_atom_kind kind_a, int slot_a,
+                         bool pair, enum panvk_kbase_atom_kind kind_b,
+                         int slot_b)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   struct panvk_priv_bo *bo = NULL;
+
+   VkResult res = panvk_priv_bo_create(dev, 4096, 0,
+                                       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo);
+   if (res != VK_SUCCESS || !bo->addr.host) {
+      if (res == VK_SUCCESS)
+         panvk_priv_bo_unref(bo);
+      return false;
+   }
+
+   uint8_t *host = bo->addr.host;
+   memset(host, 0, 128);
+   for (unsigned i = 0; i < 2; i++) {
+      pan_cast_and_pack(host + 64 * i, JOB_HEADER, header) {
+         header.type = MALI_JOB_TYPE_NULL;
+         header.index = 1 + i;
+      }
+   }
+
+   const struct panvk_kbase_inval inval = {.bo = NULL};
+   const uint64_t jc_a = bo->addr.dev;
+   const uint64_t jc_b = bo->addr.dev + 64;
+   const int64_t timeout_ns = 1000000000ll;
+   uint64_t bad_jc = 0;
+   uint32_t bad_status = 0;
+   bool ok;
+
+   if (!pair) {
+      bool status_ok = false;
+      ok = panvk_queue_jm_submit_atom(queue, &inval, kind_a, 0, slot_a, layout,
+                                      jc_a, true, true, timeout_ns,
+                                      &status_ok) &&
+           status_ok;
+   } else {
+      struct panvk_kbase_pair_result r;
+      ok = panvk_queue_jm_submit_pair(queue, layout, kind_a, 0, slot_a, jc_a,
+                                      kind_b, 0, slot_b, jc_b, timeout_ns,
+                                      &r) &&
+           panvk_kbase_wait_chain_done(dev, &inval, jc_a, 200, &bad_jc,
+                                       &bad_status) &&
+           panvk_kbase_wait_chain_done(dev, &inval, jc_b, 200, &bad_jc,
+                                       &bad_status);
+   }
+
+   panvk_priv_bo_unref(bo);
+   return ok;
+}
+
+static const char *
+panvk_kbase_kind_name(enum panvk_kbase_atom_kind kind)
+{
+   switch (kind) {
+   case PANVK_KBASE_ATOM_VERTEX_TILER:
+      return "vertex/tiler";
+   case PANVK_KBASE_ATOM_FRAGMENT:
+      return "fragment";
+   case PANVK_KBASE_ATOM_COMPUTE:
+      return "compute";
+   }
+   return "?";
+}
+
+/* Decide, once per queue, which parts of the policy this kernel takes. Every
+ * step that deviates from the verified default (one atom per ioctl, kernel
+ * routing, medium priority, one atom awaited at a time) is probed first and
+ * silently stays on the default if the probe doesn't pass. */
+static void
+panvk_kbase_policy_resolve(struct panvk_gpu_queue *queue)
+{
+   if (queue->jm_policy.resolved)
+      return;
+
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const bool verbose = panvk_kbase_verify_enabled();
+
+   queue->jm_policy.resolved = true;
+   queue->jm_policy.pipeline = false;
+   queue->jm_policy.prio = PANVK_KBASE_JD_PRIO_MEDIUM;
+   for (unsigned k = 0; k <= PANVK_KBASE_ATOM_COMPUTE; k++)
+      queue->jm_policy.slot[k] = -1;
+
+   const enum panvk_kbase_atom_layout layout =
+      panvk_kbase_atom_layout_get(queue);
+
+   /* Priority: just a field in the atom, no probe needed; the kernel clamps
+    * what the context isn't allowed. */
+   const char *prio_env = os_get_option("PANVK_KBASE_PRIO");
+   if (prio_env && prio_env[0]) {
+      if (!strcmp(prio_env, "low"))
+         queue->jm_policy.prio = PANVK_KBASE_JD_PRIO_LOW;
+      else if (!strcmp(prio_env, "medium"))
+         queue->jm_policy.prio = PANVK_KBASE_JD_PRIO_MEDIUM;
+      else if (!strcmp(prio_env, "high"))
+         queue->jm_policy.prio = PANVK_KBASE_JD_PRIO_HIGH;
+      else if (!strcmp(prio_env, "realtime"))
+         queue->jm_policy.prio = PANVK_KBASE_JD_PRIO_REALTIME;
+      else
+         mesa_logw("panvk: ignoring invalid PANVK_KBASE_PRIO=%s", prio_env);
+   }
+
+   /* Job slots from JS_FEATURES. All three kinds need a slot (the kernel
+    * routes by kind, so a table that can't serve one of them isn't one to
+    * trust), and one NULL job per distinct slot has to execute. */
+   const char *slot_env = os_get_option("PANVK_KBASE_JOB_SLOT");
+   if (!slot_env || strcmp(slot_env, "auto")) {
+      int cand[PANVK_KBASE_ATOM_COMPUTE + 1];
+      bool have_all = true;
+
+      for (unsigned k = 0; k <= PANVK_KBASE_ATOM_COMPUTE; k++) {
+         cand[k] = panvk_kbase_pick_slot(dev, (enum panvk_kbase_atom_kind)k);
+         have_all = have_all && cand[k] >= 0;
+      }
+
+      if (!have_all) {
+         if (verbose)
+            mesa_logw("panvk: kbase: JS_FEATURES name no job slot for every "
+                      "atom kind (vertex/tiler %d, fragment %d, compute %d); "
+                      "slot routing stays with the kernel",
+                      cand[PANVK_KBASE_ATOM_VERTEX_TILER],
+                      cand[PANVK_KBASE_ATOM_FRAGMENT],
+                      cand[PANVK_KBASE_ATOM_COMPUTE]);
+      } else {
+         bool ok = true;
+
+         for (unsigned k = 0; k <= PANVK_KBASE_ATOM_COMPUTE && ok; k++) {
+            bool probed = false;
+            for (unsigned j = 0; j < k; j++)
+               probed = probed || cand[j] == cand[k];
+            if (probed)
+               continue;
+
+            ok = panvk_kbase_policy_probe(queue, layout,
+                                          (enum panvk_kbase_atom_kind)k,
+                                          cand[k], false,
+                                          PANVK_KBASE_ATOM_VERTEX_TILER, -1);
+            if (!ok)
+               mesa_logw("panvk: kbase: an explicit job slot (%s atom on JS%d) "
+                         "was not executed; slot routing stays with the "
+                         "kernel (PANVK_KBASE_JOB_SLOT=auto silences this)",
+                         panvk_kbase_kind_name((enum panvk_kbase_atom_kind)k),
+                         cand[k]);
+         }
+
+         if (ok) {
+            for (unsigned k = 0; k <= PANVK_KBASE_ATOM_COMPUTE; k++)
+               queue->jm_policy.slot[k] = (int8_t)cand[k];
+         }
+      }
+   }
+
+   /* VT -> FS dependency. The probe is two vertex/tiler-kind NULL atoms: the
+    * dependency semantics are what is new, a fragment atom on its own slot
+    * is the same atom it has always been. */
+   const char *pipe_env = os_get_option("PANVK_KBASE_PIPELINE");
+   if (!(pipe_env && pipe_env[0] == '0') && !verbose) {
+      const int slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_VERTEX_TILER];
+
+      queue->jm_policy.pipeline = panvk_kbase_policy_probe(
+         queue, layout, PANVK_KBASE_ATOM_VERTEX_TILER, slot, true,
+         PANVK_KBASE_ATOM_VERTEX_TILER, slot);
+
+      if (!queue->jm_policy.pipeline)
+         mesa_logw("panvk: kbase: a dependent atom pair was not executed; "
+                   "vertex/tiler and fragment atoms are submitted one at a "
+                   "time (PANVK_KBASE_PIPELINE=0 silences this)");
+   }
+
+   const int vt_slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_VERTEX_TILER];
+   const int fs_slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_FRAGMENT];
+   const int cs_slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_COMPUTE];
+   const char *pipe = queue->jm_policy.pipeline ? "on" : "off";
+
+   if (verbose)
+      mesa_logw("panvk: kbase submission policy: slots vertex/tiler=%d "
+                "fragment=%d compute=%d (-1: kernel routing), VT->FS "
+                "pipelining %s, prio %u",
+                vt_slot, fs_slot, cs_slot, pipe, queue->jm_policy.prio);
+   else
+      mesa_logi("panvk: kbase submission policy: slots vertex/tiler=%d "
+                "fragment=%d compute=%d (-1: kernel routing), VT->FS "
+                "pipelining %s, prio %u",
+                vt_slot, fs_slot, cs_slot, pipe, queue->jm_policy.prio);
 }
 
 static bool
@@ -1201,31 +1770,37 @@ panvk_jm_read_u32(struct panvk_device *dev, const struct panvk_buffer *buffer,
 }
 
 static bool
-panvk_jm_write_u32(struct panvk_device *dev, const struct panvk_buffer *buffer,
-                   uint64_t offset, uint32_t value)
+panvk_jm_write_bytes(struct panvk_device *dev, const struct panvk_buffer *buffer,
+                     uint64_t offset, const void *data, uint32_t size)
 {
    void *unmap_base;
    size_t unmap_size;
    const uint32_t *ptr = panvk_jm_map_indirect_args(
-      dev, buffer, offset, sizeof(uint32_t), &unmap_base, &unmap_size);
+      dev, buffer, offset, size, &unmap_base, &unmap_size);
 
    if (!ptr)
       return false;
 
    /* The mapping is read/write, panvk_jm_map_indirect_args() just hands out
     * a const pointer because most of its callers only read. */
-   uint32_t *dst = (uint32_t *)(uintptr_t)ptr;
-   *dst = value;
+   void *dst = (void *)(uintptr_t)ptr;
+   memcpy(dst, data, size);
 
    pan_kmod_queue_bo_map_sync(buffer->mem->bo, buffer->mem_offset + offset, dst,
-                              sizeof(uint32_t),
-                              PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+                              size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
    if (unmap_base)
       pan_kmod_bo_munmap(buffer->mem->bo, unmap_base, unmap_size);
 
    return true;
+}
+
+static bool
+panvk_jm_write_u32(struct panvk_device *dev, const struct panvk_buffer *buffer,
+                   uint64_t offset, uint32_t value)
+{
+   return panvk_jm_write_bytes(dev, buffer, offset, &value, sizeof(value));
 }
 
 /* Flip the header between NULL and the real job type. The job keeps its state
@@ -1292,6 +1867,8 @@ panvk_jm_resolve_xfb_begin(struct panvk_jm_resolve_ctx *ctx,
 
       ctx->cmdbuf->xfb_cpu.running[i] = offset;
    }
+
+   ctx->cmdbuf->query_cpu.xfb_draw_seen = false;
 }
 
 /* vkCmdEndTransformFeedbackEXT: hand the final byte offsets to the counter
@@ -1315,6 +1892,8 @@ panvk_jm_resolve_xfb_end(struct panvk_jm_resolve_ctx *ctx,
    /* What we just wrote could be a predicate or a draw count. */
    ctx->pred_valid = false;
    ctx->count_buffer = NULL;
+
+   ctx->cmdbuf->query_cpu.xfb_draw_seen = false;
 }
 
 /* The transform feedback compute job of a draw: tell it where in each bound
@@ -1343,6 +1922,361 @@ panvk_jm_resolve_xfb_draw(struct panvk_jm_resolve_ctx *ctx,
    }
 
    panvk_jm_set_job_enabled(f, run);
+
+   /* The PANVK_JM_QUERY_DRAW recorded for this draw, if a query counts it,
+    * follows right after: it needs to know whether the capture ran (the
+    * "primitives written" of a transform feedback query). */
+   ctx->cmdbuf->query_cpu.xfb_draw_seen = true;
+   ctx->cmdbuf->query_cpu.xfb_draw_ran = run;
+}
+
+/* Transform feedback and primitives generated queries (see
+ * jm/panvk_vX_cmd_query.c). The query being counted is in
+ * cmdbuf->query_cpu; its values are stored in the pool when it ends. */
+
+static bool
+panvk_jm_query_is_available(struct panvk_query_pool *pool, uint32_t query)
+{
+   bool available = false;
+
+   panvk_priv_mem_readback(pool->available_mem,
+                           panvk_query_available_offset(pool, query),
+                           struct panvk_query_available_obj, obj) {
+      available = obj->value != 0;
+   }
+
+   return available;
+}
+
+/* Store the values of a query (all zero for NULL) and its availability. */
+static void
+panvk_jm_query_store(struct panvk_query_pool *pool, uint32_t query,
+                     const uint64_t *value, bool available)
+{
+   const uint32_t count = panvk_query_pool_cpu_value_count(pool);
+
+   panvk_priv_mem_write_array(pool->mem, panvk_query_offset(pool, query),
+                              struct panvk_query_report, count, report) {
+      for (uint32_t i = 0; i < count; i++)
+         report[i].value = value ? value[i] : 0;
+   }
+
+   panvk_priv_mem_write_array(pool->available_mem,
+                              panvk_query_available_offset(pool, query),
+                              struct panvk_query_available_obj, 1, obj) {
+      obj->value = available;
+   }
+}
+
+static void
+panvk_jm_resolve_query_begin(struct panvk_jm_resolve_ctx *ctx,
+                             const struct panvk_jm_indirect_fixup *f)
+{
+   struct panvk_query_pool *pool = f->query.pool;
+   struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
+   const enum panvk_jm_cpu_query slot =
+      panvk_jm_cpu_query_slot(pool->vk.query_type);
+
+   cmdbuf->query_cpu.active[slot].pool = pool;
+   cmdbuf->query_cpu.active[slot].query = f->query.first;
+   memset(cmdbuf->query_cpu.active[slot].value, 0,
+          sizeof(cmdbuf->query_cpu.active[slot].value));
+
+   /* The counts start from zero, which is also what a partial result read
+    * before the query ends has to see; and the query isn't available until it
+    * ends. */
+   panvk_jm_query_store(pool, f->query.first, NULL, false);
+
+   cmdbuf->query_cpu.xfb_draw_seen = false;
+}
+
+static void
+panvk_jm_resolve_query_end(struct panvk_jm_resolve_ctx *ctx,
+                           const struct panvk_jm_indirect_fixup *f)
+{
+   struct panvk_query_pool *pool = f->query.pool;
+   struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
+   const enum panvk_jm_cpu_query slot =
+      panvk_jm_cpu_query_slot(pool->vk.query_type);
+
+   /* An End without its Begin in this command buffer is invalid usage; give
+    * the query an all-zero result rather than leave it unavailable forever. */
+   const bool matches = cmdbuf->query_cpu.active[slot].pool == pool &&
+                        cmdbuf->query_cpu.active[slot].query == f->query.first;
+
+   panvk_jm_query_store(pool, f->query.first,
+                        matches ? cmdbuf->query_cpu.active[slot].value : NULL,
+                        true);
+
+   if (matches)
+      cmdbuf->query_cpu.active[slot].pool = NULL;
+}
+
+static void
+panvk_jm_resolve_query_reset(struct panvk_jm_resolve_ctx *ctx,
+                             const struct panvk_jm_indirect_fixup *f)
+{
+   for (uint32_t i = 0; i < f->query.count; i++)
+      panvk_jm_query_store(f->query.pool, f->query.first + i, NULL, false);
+}
+
+/* Encode one query result word: 64 bits with VK_QUERY_RESULT_64_BIT, else the
+ * low 32 bits. Returns the size of the word. */
+static uint32_t
+panvk_jm_query_word(uint8_t *out, VkQueryResultFlags flags, uint64_t value)
+{
+   if (flags & VK_QUERY_RESULT_64_BIT) {
+      memcpy(out, &value, sizeof(value));
+      return sizeof(value);
+   }
+
+   const uint32_t value32 = (uint32_t)value;
+
+   memcpy(out, &value32, sizeof(value32));
+   return sizeof(value32);
+}
+
+/* vkCmdCopyQueryPoolResults() of a CPU counted pool. */
+static void
+panvk_jm_resolve_query_copy(struct panvk_jm_resolve_ctx *ctx,
+                            const struct panvk_jm_indirect_fixup *f)
+{
+   struct panvk_query_pool *pool = f->query.pool;
+   const VkQueryResultFlags flags = f->query.flags;
+   const uint32_t value_count = panvk_query_pool_cpu_value_count(pool);
+   const uint32_t word = (flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4;
+   bool failed = false;
+
+   for (uint32_t i = 0; i < f->query.count; i++) {
+      const uint32_t query = f->query.first + i;
+      const uint64_t dst_offset =
+         f->query.dst_offset + (uint64_t)i * f->query.dst_stride;
+      const bool available = panvk_jm_query_is_available(pool, query);
+      uint64_t value[2] = {0};
+
+      panvk_priv_mem_readback_array(pool->mem, panvk_query_offset(pool, query),
+                                    struct panvk_query_report, value_count,
+                                    report) {
+         for (uint32_t v = 0; v < value_count; v++)
+            value[v] = report[v].value;
+      }
+
+      /* A query that isn't available yet can't be waited for here (everything
+       * is resolved in recording order, nothing will make it available any
+       * later): what it has counted so far is as good as it gets. */
+      if (available ||
+          (flags & (VK_QUERY_RESULT_PARTIAL_BIT | VK_QUERY_RESULT_WAIT_BIT))) {
+         uint8_t out[2 * sizeof(uint64_t)];
+         uint32_t size = 0;
+
+         for (uint32_t v = 0; v < value_count; v++)
+            size += panvk_jm_query_word(out + size, flags, value[v]);
+
+         failed |= !panvk_jm_write_bytes(ctx->dev, f->query.dst, dst_offset, out,
+                                         size);
+      }
+
+      /* The availability word follows the values, written or not. */
+      if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) {
+         uint8_t out[sizeof(uint64_t)];
+
+         panvk_jm_query_word(out, flags, available);
+         failed |= !panvk_jm_write_bytes(ctx->dev, f->query.dst,
+                                         dst_offset + value_count * word, out,
+                                         word);
+      }
+   }
+
+   if (failed)
+      mesa_loge("panvk: couldn't write the results of a query copy");
+
+   /* What we just wrote could be a predicate or a draw count. */
+   ctx->pred_valid = false;
+   ctx->count_buffer = NULL;
+}
+
+/* The number of primitives a draw of `vertex_count` vertices makes. Indexed
+ * draws with primitive restart have to look at the indices: they say where the
+ * primitives start over. */
+static uint64_t
+panvk_jm_count_prims(struct panvk_jm_resolve_ctx *ctx, enum mesa_prim prim,
+                     uint32_t vertex_count, const struct panvk_buffer *index_buffer,
+                     uint64_t index_offset, uint32_t index_size)
+{
+   const int plain = MIN2(vertex_count, (uint32_t)INT32_MAX);
+
+   if (!index_size || !index_buffer)
+      return u_decomposed_prims_for_vertices(prim, plain);
+
+   void *unmap_base = NULL;
+   size_t unmap_size = 0;
+   const uint64_t bytes = (uint64_t)vertex_count * index_size;
+   const uint8_t *indices =
+      bytes <= UINT32_MAX
+         ? (const uint8_t *)panvk_jm_map_indirect_args(
+              ctx->dev, index_buffer, index_offset, bytes, &unmap_base,
+              &unmap_size)
+         : NULL;
+
+   if (!indices) {
+      mesa_loge("panvk: couldn't read back the index buffer of a primitive "
+                "restart draw; counting its primitives as if no index "
+                "restarted them");
+      return u_decomposed_prims_for_vertices(prim, plain);
+   }
+
+   const uint32_t restart = index_size == 1   ? 0xffu
+                            : index_size == 2 ? 0xffffu
+                                              : 0xffffffffu;
+   uint64_t prims = 0;
+   uint32_t run = 0;
+
+   for (uint32_t i = 0; i < vertex_count; i++) {
+      uint32_t index;
+
+      if (index_size == 1) {
+         index = indices[i];
+      } else if (index_size == 2) {
+         uint16_t index16;
+
+         memcpy(&index16, indices + i * 2, sizeof(index16));
+         index = index16;
+      } else {
+         memcpy(&index, indices + (uint64_t)i * 4, sizeof(index));
+      }
+
+      if (index == restart) {
+         prims += u_decomposed_prims_for_vertices(prim, MIN2(run, INT32_MAX));
+         run = 0;
+      } else {
+         run++;
+      }
+   }
+
+   prims += u_decomposed_prims_for_vertices(prim, MIN2(run, INT32_MAX));
+
+   if (unmap_base)
+      pan_kmod_bo_munmap(index_buffer->mem->bo, unmap_base, unmap_size);
+
+   return prims;
+}
+
+/* Add the primitives of a draw to the queries that count it. `prims` is what
+ * one view of the draw makes. */
+static void
+panvk_jm_query_count_draw(struct panvk_jm_resolve_ctx *ctx, uint8_t mask,
+                          uint64_t prims, uint32_t view_count, bool captured)
+{
+   struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
+
+   if ((mask & BITFIELD_BIT(PANVK_JM_CPU_QUERY_PGQ)) &&
+       cmdbuf->query_cpu.active[PANVK_JM_CPU_QUERY_PGQ].pool)
+      cmdbuf->query_cpu.active[PANVK_JM_CPU_QUERY_PGQ].value[0] +=
+         prims * view_count;
+
+   /* The vertex shader outputs are captured once, whatever the number of
+    * views. */
+   if ((mask & BITFIELD_BIT(PANVK_JM_CPU_QUERY_XFB)) &&
+       cmdbuf->query_cpu.active[PANVK_JM_CPU_QUERY_XFB].pool) {
+      uint64_t *value = cmdbuf->query_cpu.active[PANVK_JM_CPU_QUERY_XFB].value;
+
+      /* Written first, needed second. */
+      if (captured)
+         value[0] += prims;
+      value[1] += prims;
+   }
+}
+
+static void
+panvk_jm_resolve_query_draw(struct panvk_jm_resolve_ctx *ctx,
+                            const struct panvk_jm_indirect_fixup *f)
+{
+   struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
+   const bool captured =
+      cmdbuf->query_cpu.xfb_draw_seen && cmdbuf->query_cpu.xfb_draw_ran;
+
+   cmdbuf->query_cpu.xfb_draw_seen = false;
+
+   /* A draw the predicate discards doesn't make any primitive. */
+   if (!panvk_jm_cond_passes(ctx, &f->cond))
+      return;
+
+   const uint64_t prims =
+      panvk_jm_count_prims(ctx, f->query_draw.prim, f->query_draw.vertex_count,
+                           f->query_draw.index_buffer,
+                           f->query_draw.index_offset,
+                           f->query_draw.index_size) *
+      f->query_draw.instance_count;
+
+   panvk_jm_query_count_draw(ctx, f->query_draw.mask, prims,
+                             f->query_draw.view_count, captured);
+}
+
+/* The same for an indirect draw, once its arguments are known. The caller
+ * has checked that the predicate and the draw count let it through. Indirect
+ * draws are not captured by transform feedback. */
+static void
+panvk_jm_query_count_indirect_draw(struct panvk_jm_resolve_ctx *ctx,
+                                   const struct panvk_jm_indirect_fixup *f,
+                                   const uint32_t *args)
+{
+   const bool indexed = f->kind == PANVK_JM_INDIRECT_DRAW_INDEXED;
+   const bool restart = indexed && f->draw.primitive_restart;
+
+   /* args[2] is firstIndex of an indexed draw. */
+   const uint64_t prims =
+      panvk_jm_count_prims(
+         ctx, f->draw.query_prim, args[0],
+         restart ? f->draw.index_buffer : NULL,
+         f->draw.index_buffer_offset +
+            (uint64_t)args[2] * f->draw.index_size,
+         restart ? f->draw.index_size : 0) *
+      args[1];
+
+   panvk_jm_query_count_draw(ctx, f->draw.query_mask, prims, 1, false);
+}
+
+/* fillModeNonSolid: the draw was recorded with VK_POLYGON_MODE_LINE as the
+ * line list of the edges of its triangles. Work the edges out of the indices
+ * the application's index buffer holds now, and give the job their number.
+ * The expanded indices go to the draw's private buffer, which is flushed
+ * together with the rest of the descriptor pool once everything is
+ * resolved. */
+static void
+panvk_jm_resolve_poly_draw(struct panvk_jm_resolve_ctx *ctx,
+                           struct panvk_jm_indirect_fixup *f)
+{
+   const struct panvk_jm_poly_draw *p = &f->poly;
+
+   if (!panvk_jm_cond_passes(ctx, &f->cond)) {
+      panvk_jm_set_job_enabled(f, false);
+      return;
+   }
+
+   uint32_t count = 0;
+   const uint64_t bytes = (uint64_t)p->src_count * p->src_index_size;
+   void *unmap_base = NULL;
+   size_t unmap_size = 0;
+   const void *src = NULL;
+
+   if (p->src_buffer && bytes <= UINT32_MAX)
+      src = panvk_jm_map_indirect_args(ctx->dev, p->src_buffer, p->src_offset,
+                                       bytes, &unmap_base, &unmap_size);
+
+   if (src) {
+      count = panvk_per_arch(jm_poly_expand_lines)(
+         p->src_prim, src, p->src_index_size, p->src_count, p->restart,
+         p->dst);
+      assert(count <= p->dst_capacity);
+
+      if (unmap_base)
+         pan_kmod_bo_munmap(p->src_buffer->mem->bo, unmap_base, unmap_size);
+   } else {
+      mesa_loge("panvk: couldn't read back the indices of a wireframe draw; "
+                "draw skipped");
+   }
+
+   panvk_jm_set_job_enabled(f, panvk_per_arch(jm_apply_poly_draw)(f, count));
 }
 
 /* Valhall/JM has no hardware (or GPU-kernel) path to read indirect draw /
@@ -1371,6 +2305,24 @@ panvk_jm_resolve_indirect(struct panvk_device *dev,
          continue;
       case PANVK_JM_JOB_XFB:
          panvk_jm_resolve_xfb_draw(&ctx, f);
+         continue;
+      case PANVK_JM_QUERY_BEGIN:
+         panvk_jm_resolve_query_begin(&ctx, f);
+         continue;
+      case PANVK_JM_QUERY_END:
+         panvk_jm_resolve_query_end(&ctx, f);
+         continue;
+      case PANVK_JM_QUERY_RESET:
+         panvk_jm_resolve_query_reset(&ctx, f);
+         continue;
+      case PANVK_JM_QUERY_COPY:
+         panvk_jm_resolve_query_copy(&ctx, f);
+         continue;
+      case PANVK_JM_QUERY_DRAW:
+         panvk_jm_resolve_query_draw(&ctx, f);
+         continue;
+      case PANVK_JM_POLY_DRAW:
+         panvk_jm_resolve_poly_draw(&ctx, f);
          continue;
       case PANVK_JM_JOB_PREDICATED:
          panvk_jm_set_job_enabled(f, panvk_jm_cond_passes(&ctx, &f->cond));
@@ -1445,6 +2397,11 @@ panvk_jm_resolve_indirect(struct panvk_device *dev,
          run = f->kind == PANVK_JM_INDIRECT_DISPATCH
                   ? panvk_per_arch(jm_apply_indirect_dispatch)(f, args)
                   : panvk_per_arch(jm_apply_indirect_draw)(f, args);
+
+         /* The queries that count this draw (an empty draw makes no
+          * primitive, it just adds zero). */
+         if (f->kind != PANVK_JM_INDIRECT_DISPATCH && f->draw.query_mask)
+            panvk_jm_query_count_indirect_draw(&ctx, f, args);
       } else {
          mesa_loge("panvk: couldn't read back indirect command arguments; "
                    "command skipped");
@@ -1506,18 +2463,52 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
     * make sure things are GPU-visible. */
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
+   panvk_kbase_policy_resolve(queue);
+
+   const enum panvk_kbase_atom_kind vtc_kind =
+      batch->vtc_is_compute ? PANVK_KBASE_ATOM_COMPUTE
+                            : PANVK_KBASE_ATOM_VERTEX_TILER;
+   const int vtc_slot = queue->jm_policy.slot[vtc_kind];
+   const int frag_slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_FRAGMENT];
+
+   /* Without PERMON kbase leaves the GPU timestamp counter stopped, and a
+    * WRITE_VALUE SYSTEM_TIMESTAMP job stores a stale value. The fragment
+    * atom never reads the counter, so only the vertex/tiler/compute atom
+    * needs it. */
+   const uint32_t vtc_extra_core_req =
+      batch->timestamps ? PANVK_KBASE_JD_REQ_PERMON : 0;
+
+   /* A batch with both chains hands them to the kernel together, the
+    * fragment atom depending on the vertex/tiler one, and waits once (see
+    * panvk_queue_jm_submit_pair()). The two blocks below then only look at
+    * the outcome. Compute-only batches have no fragment chain, and a failed
+    * dependency submit leaves the fragment atom to the one-atom path. */
+   struct panvk_kbase_pair_result pair = {0};
+   bool pipelined = false;
+   if (queue->jm_policy.pipeline && batch->vtc_jc.first_job &&
+       batch->frag_jc.first_job && !batch->vtc_is_compute) {
+      pipelined = true;
+      panvk_queue_jm_submit_pair(
+         queue, panvk_kbase_atom_layout_get(queue), vtc_kind,
+         vtc_extra_core_req, vtc_slot, batch->vtc_jc.first_job,
+         PANVK_KBASE_ATOM_FRAGMENT, 0, frag_slot, batch->frag_jc.first_job, 0,
+         &pair);
+
+      if (!pair.b_posted && pair.a_ok) {
+         mesa_logw("panvk: kbase refused a dependent fragment atom; "
+                   "submitting vertex/tiler and fragment atoms one at a "
+                   "time from now on");
+         queue->jm_policy.pipeline = false;
+      }
+   }
+
    if (batch->vtc_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
-      /* Without PERMON kbase leaves the GPU timestamp counter stopped, and a
-       * WRITE_VALUE SYSTEM_TIMESTAMP job stores a stale value. The fragment
-       * atom never reads the counter, so only this atom needs it. */
-      const uint32_t vtc_extra_core_req =
-         batch->timestamps ? PANVK_KBASE_JD_REQ_PERMON : 0;
-      bool ok = panvk_queue_jm_submit_atom(
-         queue, &inval, batch->vtc_is_compute ? PANVK_KBASE_ATOM_COMPUTE
-         : PANVK_KBASE_ATOM_VERTEX_TILER,
-         vtc_extra_core_req, panvk_kbase_atom_layout_get(queue),
-         batch->vtc_jc.first_job, false, false, 0, NULL);
+      bool ok = pipelined ? pair.a_ok
+                          : panvk_queue_jm_submit_atom(
+                               queue, &inval, vtc_kind, vtc_extra_core_req,
+                               vtc_slot, panvk_kbase_atom_layout_get(queue),
+                               batch->vtc_jc.first_job, false, false, 0, NULL);
 
       /* Decode/abort-on-fault must NOT be skipped just because this atom
        * already failed -- that's exactly the case where the dump is
@@ -1569,10 +2560,12 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
 
    if (batch->frag_jc.first_job) {
       const struct panvk_kbase_inval inval = {.pool = &cmdbuf->desc_pool};
-      bool ok = panvk_queue_jm_submit_atom(
-         queue, &inval, PANVK_KBASE_ATOM_FRAGMENT, 0,
-         panvk_kbase_atom_layout_get(queue), batch->frag_jc.first_job, false,
-         false, 0, NULL);
+      bool ok = (pipelined && pair.b_posted)
+                   ? pair.b_ok
+                   : panvk_queue_jm_submit_atom(
+                        queue, &inval, PANVK_KBASE_ATOM_FRAGMENT, 0, frag_slot,
+                        panvk_kbase_atom_layout_get(queue),
+                        batch->frag_jc.first_job, false, false, 0, NULL);
 
       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC) || !ok) {
          panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
@@ -1673,6 +2666,12 @@ panvk_queue_submit_cmdbuf(struct panvk_gpu_queue *queue,
                           struct panvk_cmd_buffer *cmdbuf)
 {
    VkResult result;
+
+#if PAN_ARCH >= 9
+   /* Nothing a previous submission of this command buffer left behind counts:
+    * every query starts at its Begin. */
+   memset(&cmdbuf->query_cpu, 0, sizeof(cmdbuf->query_cpu));
+#endif
 
    list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
       result = panvk_queue_wait_events(queue, batch);

@@ -81,6 +81,123 @@ close_batch(struct panvk_cmd_buffer *cmd, bool had_batch)
       panvk_per_arch(cmd_close_batch)(cmd);
 }
 
+#if PAN_ARCH == 9
+/* Transform feedback and primitives generated queries of the Valhall job
+ * manager backend.
+ *
+ * A job chain can neither count primitives nor accumulate anything in memory,
+ * but how many primitives a draw makes only depends on its topology and its
+ * counts, which are known when it is recorded (or, for an indirect draw, once
+ * the queue has read its arguments back). So none of it goes through the GPU:
+ * Begin, End, Reset, CopyQueryPoolResults and every draw record a fixup (see
+ * PANVK_JM_QUERY_* in panvk_cmd_buffer.h), and when the batch is submitted the
+ * queue replays them in recording order, adding up the primitives in
+ * panvk_cmd_buffer::query_cpu and storing the results in the pool's memory.
+ * Reset and copy can't be left to the GPU kernels the other query types use:
+ * those would run after the CPU wrote its results, and undo them.
+ *
+ * What counts, as on the CSF backend:
+ *  - primitives generated: the primitives every draw makes, whether or not a
+ *    transform feedback capture is running, and also with rasterizer discard;
+ *  - transform feedback: during a capture only. "Needed" is what the draws make
+ *    (indirect ones included), "written" is what the captures of those draws
+ *    actually stored: indirect draws aren't captured, and a capture that
+ *    doesn't fit the bound buffers is dropped as a whole (see
+ *    panvk_jm_resolve_xfb_draw()). */
+
+/* The fixups go to the batch being recorded. With none (a query command
+ * outside of a render pass, right after a barrier), one is opened and closed
+ * around the fixup, which then runs in order like any other batch. */
+static void
+record_cpu_query_fixup(struct panvk_cmd_buffer *cmd,
+                       const struct panvk_jm_indirect_fixup *fixup)
+{
+   bool had_batch;
+   struct panvk_batch *batch = open_batch(cmd, &had_batch);
+
+   util_dynarray_append(&batch->indirect_fixups, *fixup);
+
+   close_batch(cmd, had_batch);
+}
+
+static void
+cpu_query_begin_end(struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool,
+                    uint32_t query, bool begin)
+{
+   const struct panvk_jm_indirect_fixup fixup = {
+      .kind = begin ? PANVK_JM_QUERY_BEGIN : PANVK_JM_QUERY_END,
+      .query = {.pool = pool, .first = query, .count = 1},
+   };
+
+   record_cpu_query_fixup(cmd, &fixup);
+
+   if (panvk_jm_cpu_query_slot(pool->vk.query_type) == PANVK_JM_CPU_QUERY_XFB)
+      cmd->state.gfx.jm_query.xfb = begin;
+   else
+      cmd->state.gfx.jm_query.pgq = begin;
+}
+
+uint8_t
+panvk_per_arch(jm_query_draw_mask)(const struct panvk_cmd_buffer *cmd)
+{
+   const struct panvk_cmd_graphics_state *gfx = &cmd->state.gfx;
+
+   /* The draws of meta operations (clears, blits, resolves...) are the
+    * driver's own: no query sees them. */
+   if (gfx->vk_meta)
+      return 0;
+
+   uint8_t mask = 0;
+
+   if (gfx->jm_query.pgq)
+      mask |= BITFIELD_BIT(PANVK_JM_CPU_QUERY_PGQ);
+
+   /* A transform feedback query counts while a capture is running. */
+   if (gfx->jm_query.xfb && gfx->xfb.enabled)
+      mask |= BITFIELD_BIT(PANVK_JM_CPU_QUERY_XFB);
+
+   return mask;
+}
+
+void
+panvk_per_arch(jm_query_track_draw)(struct panvk_cmd_buffer *cmd,
+                                    const struct panvk_draw_info *draw)
+{
+   const uint8_t mask = panvk_per_arch(jm_query_draw_mask)(cmd);
+
+   if (!mask)
+      return;
+
+   struct panvk_batch *batch = cmd->cur_batch;
+   assert(batch);
+
+   const uint32_t view_mask = cmd->state.gfx.render.view_mask;
+   struct panvk_jm_indirect_fixup fixup = {
+      .kind = PANVK_JM_QUERY_DRAW,
+      .cond = panvk_per_arch(jm_cond_render_ref)(cmd),
+      .query_draw = {
+         .mask = mask,
+         .prim = draw->prim,
+         .vertex_count = draw->vertex.count,
+         .instance_count = draw->instance.count,
+         .view_count = view_mask ? util_bitcount(view_mask) : 1,
+      },
+   };
+
+   /* Where a primitive ends depends on the restart indices. */
+   if (draw->index.index_size && draw->index.restart_enable &&
+       cmd->state.gfx.ib.buffer) {
+      fixup.query_draw.index_buffer = cmd->state.gfx.ib.buffer;
+      fixup.query_draw.index_offset =
+         cmd->state.gfx.ib.offset +
+         (uint64_t)draw->index.offset * draw->index.index_size;
+      fixup.query_draw.index_size = draw->index.index_size;
+   }
+
+   util_dynarray_append(&batch->indirect_fixups, fixup);
+}
+#endif /* PAN_ARCH == 9 */
+
 static void
 panvk_emit_clear_queries(struct panvk_cmd_buffer *cmd,
                          struct panvk_query_pool *pool, bool availaible,
@@ -114,6 +231,18 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
 
    if (queryCount == 0)
       return;
+
+#if PAN_ARCH == 9
+   if (panvk_query_pool_is_cpu_counted(pool)) {
+      const struct panvk_jm_indirect_fixup fixup = {
+         .kind = PANVK_JM_QUERY_RESET,
+         .query = {.pool = pool, .first = firstQuery, .count = queryCount},
+      };
+
+      record_cpu_query_fixup(cmd, &fixup);
+      return;
+   }
+#endif
 
    panvk_emit_clear_queries(cmd, pool, false, firstQuery, queryCount);
 }
@@ -228,9 +357,17 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   /* Transform feedback queries: VK_EXT_transform_feedback is only exposed
-    * on CSF (PAN_ARCH >= 10), so there is nothing to do here on JM. */
+   /* Only stream 0 exists (maxTransformFeedbackStreams is 1). */
    assert(index == 0);
+
+#if PAN_ARCH == 9
+   /* Transform feedback and primitives generated queries are counted by the
+    * queue, see above. */
+   if (panvk_query_pool_is_cpu_counted(pool)) {
+      cpu_query_begin_end(cmd, pool, query, true);
+      return;
+   }
+#endif
 
    bool had_batch;
    struct panvk_batch *batch = open_batch(cmd, &had_batch);
@@ -272,9 +409,15 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   /* Transform feedback queries: VK_EXT_transform_feedback is only exposed
-    * on CSF (PAN_ARCH >= 10), so there is nothing to do here on JM. */
+   /* Only stream 0 exists (maxTransformFeedbackStreams is 1). */
    assert(index == 0);
+
+#if PAN_ARCH == 9
+   if (panvk_query_pool_is_cpu_counted(pool)) {
+      cpu_query_begin_end(cmd, pool, query, false);
+      return;
+   }
+#endif
 
    bool end_sync = cmd->cur_batch != NULL;
 
@@ -354,6 +497,30 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(panvk_buffer, dst_buffer, dstBuffer);
+
+#if PAN_ARCH == 9
+   /* The results of these pools are CPU data, and so is the copy. Like the
+    * indirect arguments and the conditional rendering predicates, the
+    * destination is written when the batch is submitted: a barrier between
+    * whatever else writes it and this command closes the batch, as the spec
+    * requires anyway. Waiting for a query is moot, everything the queue has
+    * counted is final. */
+   if (panvk_query_pool_is_cpu_counted(pool)) {
+      const struct panvk_jm_indirect_fixup fixup = {
+         .kind = PANVK_JM_QUERY_COPY,
+         .query = {.pool = pool,
+                   .first = firstQuery,
+                   .count = queryCount,
+                   .dst = dst_buffer,
+                   .dst_offset = dstOffset,
+                   .dst_stride = stride,
+                   .flags = flags},
+      };
+
+      record_cpu_query_fixup(cmd, &fixup);
+      return;
+   }
+#endif
 
    /* XXX: Do we really need that barrier when EndQuery already handle it? */
    if ((flags & VK_QUERY_RESULT_WAIT_BIT) && cmd->cur_batch != NULL) {

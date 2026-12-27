@@ -30,6 +30,12 @@
  * The counter buffers are accessed by the CPU, so we need the VkBuffers and not
  * only their device addresses: Begin/End are the legacy entrypoints, which the
  * common runtime would otherwise turn into the "2EXT" address-only variants.
+ *
+ * VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT queries (primitives written and
+ * needed, stream 0) are counted by the same machinery, on the CPU: see
+ * jm/panvk_vX_cmd_query.c. They count the draws recorded while a capture is
+ * running, and "written" follows what the PANVK_JM_JOB_XFB fixups above
+ * decide to run.
  */
 
 #include "genxml/gen_macros.h"
