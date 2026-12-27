@@ -144,7 +144,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_calibrated_timestamps =
          device->kmod.dev->props.gpu_can_query_timestamp,
       /* Only the CSF backend implements CmdBegin/EndConditionalRendering. */
-      .EXT_conditional_rendering = PAN_ARCH >= 10,
+      .EXT_conditional_rendering = PAN_ARCH >= 9,
       .EXT_color_write_enable = true,
       /* The DCD conservative-rasterization mode only exists on v11+ (see
        * the DRAW setup in csf/panvk_vX_cmd_draw.c); on v9/v10 the extension
@@ -195,6 +195,10 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
       .EXT_pipeline_robustness = true,
+      /* Counted on the CPU at submit time on Valhall + Job Manager (see
+       * jm/panvk_vX_cmd_query.c). The CSF implementation isn't advertised by
+       * this tree and is left alone. */
+      .EXT_primitives_generated_query = PAN_ARCH == 9,
 #ifdef PANVK_USE_WSI_PLATFORM
 	  .EXT_present_timing =
          device->kmod.dev->props.gpu_can_query_timestamp,
@@ -327,8 +331,8 @@ panvk_per_arch(get_physical_device_features)(
     *
     *  - geometry/tessellation pipelines are still rejected at pipeline
     *    creation (panvk_compile_shader() returns VK_ERROR_FEATURE_NOT_PRESENT),
-    *  - VK_POLYGON_MODE_LINE/POINT triangles are drawn filled,
-    *  - only viewport/scissor 0 is programmed,
+    *  - fillModeNonSolid and multiViewport are real on Valhall/JM (see
+    *    below; of the viewports only 0 is programmed),
     *  - clip/cull distance outputs of vertex shaders are dropped unless the
     *    real emulation is switched on (PANVK_CLIP_CULL=1, see below),
     *  - BC1-BC3 work, BC4-BC7 stay unsupported (applications are expected to
@@ -360,25 +364,34 @@ panvk_per_arch(get_physical_device_features)(
       .logicOp = true,
       /* Bifrost JM can only run a single indirect draw (drawCount == 1). */
       .multiDrawIndirect = PAN_ARCH >= 9,
-      /* Valhall/JM resolves indirect draws on the CPU at submit time and
-       * can't rebuild the per-instance attribute offsets that depend on
-       * firstInstance, so don't promise it there. */
-      .drawIndirectFirstInstance = PAN_ARCH != 9,
+      /* Valhall/JM resolves indirect draws on the CPU at submit time, after
+       * the arguments have been read back. That is also when the
+       * firstInstance-dependent state is completed: the base_instance sysval
+       * and the Offset of every instance-rate attribute descriptor (for any
+       * divisor, including 0) -- see record_inst_attrib() and
+       * jm_apply_indirect_draw() in jm/panvk_vX_cmd_draw.c. */
+      .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
-      /* The hardware has no polygon mode and nothing in the driver lowers
-       * VK_POLYGON_MODE_LINE/POINT (extendedDynamicState3PolygonMode is off
-       * too): triangles were silently drawn filled. Native point/line
-       * *topologies* are unaffected by this feature.  Reported only in DXVK
-       * compatibility mode (wireframe/point fill is then drawn filled). */
-      .fillModeNonSolid = dxvk_compat,
+      /* The hardware has no polygon mode. On Valhall/JM the draw code redraws
+       * triangles with VK_POLYGON_MODE_POINT as points, and with
+       * VK_POLYGON_MODE_LINE as the lines of their edges (index lists are
+       * expanded on the CPU, see panvk_cmd_draw_v9_fill_mode() in
+       * jm/panvk_vX_cmd_draw.c for what is and isn't covered).
+       * extendedDynamicState3PolygonMode is off: the mode comes from the
+       * pipeline. Native point/line *topologies* are unaffected by this
+       * feature. */
+      .fillModeNonSolid = PAN_ARCH == 9,
       .depthBounds = false,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = false,
-      /* maxViewports is 1 and the viewport index output isn't handled.
-       * DXVK compatibility mode reports it (only viewport 0 is used). */
-      .multiViewport = dxvk_compat,
+      /* Viewport and scissor arrays are accepted (maxViewports is 16) but only
+       * entry 0 is programmed. That is exact as long as no stage can select
+       * another one: shaderOutputViewportIndex is off, and the geometry
+       * shader, the only other stage that can write the viewport index, is
+       * not supported, so every primitive goes to viewport 0. */
+      .multiViewport = PAN_ARCH == 9,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = has_texture_compression_etc2(device),
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
@@ -649,12 +662,18 @@ panvk_per_arch(get_physical_device_features)(
       .indirectMemoryCopy = PAN_ARCH >= 9,
 
       /* VK_EXT_conditional_rendering */
-      .conditionalRendering = PAN_ARCH >= 10,
+      .conditionalRendering = PAN_ARCH >= 9,
       .inheritedConditionalRendering = PAN_ARCH >= 10,
 
       /* VK_EXT_transform_feedback */
       .transformFeedback = PAN_ARCH >= 9,
       .geometryStreams = false,
+
+      /* VK_EXT_primitives_generated_query: a single vertex stream, and the
+       * count doesn't depend on what the rasterizer does with the primitives. */
+      .primitivesGeneratedQuery = PAN_ARCH == 9,
+      .primitivesGeneratedQueryWithRasterizerDiscard = PAN_ARCH == 9,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
 
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
@@ -1048,8 +1067,8 @@ panvk_per_arch(get_physical_device_properties)(
       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
       .maxSamplerAnisotropy = 16,
       /* The spec wants at least 16 once multiViewport is reported; only
-       * viewport/scissor 0 is ever programmed. */
-      .maxViewports = dxvk_compat ? 16 : 1,
+       * viewport/scissor 0 is ever programmed (see multiViewport). */
+      .maxViewports = PAN_ARCH == 9 ? 16 : 1,
       .maxViewportDimensions = {MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_DIMENSION},
       .viewportBoundsRange = {-2.0f * MAX_FRAMEBUFFER_DIMENSION, 2.0f * MAX_FRAMEBUFFER_DIMENSION - 1.0f},
       .viewportSubPixelBits = 0,
@@ -1385,10 +1404,11 @@ panvk_per_arch(get_physical_device_properties)(
       .maxTransformFeedbackStreamDataSize = PAN_ARCH >= 9 ? 2048 : 0,
       .maxTransformFeedbackBufferDataSize = PAN_ARCH >= 9 ? 512 : 0,
       .maxTransformFeedbackBufferDataStride = PAN_ARCH >= 9 ? 2048 : 0,
-      /* Queries and vkCmdDrawIndirectByteCountEXT need the CSF command
-       * stream (byte offsets kept in memory); the Job Manager path resolves
-       * the capture offsets on the CPU at submit time instead. */
-      .transformFeedbackQueries = PAN_ARCH >= 10,
+      /* vkCmdDrawIndirectByteCountEXT needs the CSF command stream (byte
+       * offsets kept in memory); the Job Manager path resolves the capture
+       * offsets on the CPU at submit time instead. Its queries are counted on
+       * the CPU as well, for stream 0 (see jm/panvk_vX_cmd_query.c). */
+      .transformFeedbackQueries = PAN_ARCH >= 9,
       .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 10,
       .transformFeedbackRasterizationStreamSelect = PAN_ARCH >= 10,
       .transformFeedbackDraw = PAN_ARCH >= 10,

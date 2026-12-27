@@ -77,6 +77,17 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
       reports_per_query = 1;
       break;
    }
+   case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+      /* Counted on the CPU when the batch is submitted (see
+       * jm/panvk_vX_cmd_query.c): one report per value the query returns,
+       * the primitives generated, or the primitives written and needed. */
+      reports_per_query =
+         pCreateInfo->queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+            ? 2
+            : 1;
+      break;
+   }
 #endif
    default:
       /* Bifrost + Job Manager timestamp queries (timestampValidBits is 0
@@ -260,6 +271,12 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
    if (vk_device_is_lost(&device->vk))
       return VK_ERROR_DEVICE_LOST;
 
+   /* How many values one query returns (before the availability, if asked
+    * for): one, except for the transform feedback queries. */
+   const uint32_t value_count =
+      pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT ? 2
+                                                                         : 1;
+
    VkResult status = VK_SUCCESS;
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query = firstQuery + i;
@@ -306,6 +323,16 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
                cpu_write_query_result(dst, 0, flags, src[0].value);
             break;
          }
+         case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+         case VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT: {
+            /* The primitives generated, or the primitives written and the
+             * primitives needed: one report each. */
+            if (write_results) {
+               for (uint32_t v = 0; v < value_count; v++)
+                  cpu_write_query_result(dst, v, flags, src[v].value);
+            }
+            break;
+         }
 #endif
          default:
             UNREACHABLE("Unsupported query type");
@@ -315,8 +342,9 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
       if (!write_results)
          status = VK_NOT_READY;
 
+      /* The availability follows the values. */
       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
-         cpu_write_query_result(dst, 1, flags, available);
+         cpu_write_query_result(dst, value_count, flags, available);
    }
 
    return status;

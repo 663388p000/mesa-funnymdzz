@@ -1032,7 +1032,15 @@ panvk_per_arch(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
       cmdbuf->state.gfx.ib.size = panvk_buffer_range(buf, offset, size);
       assert(cmdbuf->state.gfx.ib.size <= UINT32_MAX);
       cmdbuf->state.gfx.ib.dev_addr = panvk_buffer_gpu_ptr(buf, offset);
+#if PAN_ARCH == 9
+      cmdbuf->state.gfx.ib.buffer = buf;
+      cmdbuf->state.gfx.ib.offset = offset;
+#endif
    } else {
+#if PAN_ARCH == 9
+      cmdbuf->state.gfx.ib.buffer = NULL;
+      cmdbuf->state.gfx.ib.offset = 0;
+#endif
       cmdbuf->state.gfx.ib.size = 0;
       /* In case of NullDescriptors, we need to set a non-NULL address and rely
        * on out-of-bounds behavior against the zero size of the buffer. Note

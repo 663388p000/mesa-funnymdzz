@@ -41,6 +41,7 @@
 #define PANVK_MAX_XFB_BUFFERS 4
 
 struct panvk_cmd_buffer;
+struct panvk_buffer;
 
 struct panvk_attrib_buf {
    uint64_t address;
@@ -166,6 +167,14 @@ struct panvk_cmd_graphics_state {
 #if PAN_ARCH >= 10
    struct panvk_prims_generated_query_state prims_generated_query;
 #endif
+#if PAN_ARCH == 9
+   /* The CPU counted queries (see PANVK_JM_QUERY_* in jm/panvk_cmd_buffer.h)
+    * that are active while draws are recorded. */
+   struct {
+      bool pgq; /* VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT */
+      bool xfb; /* VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT */
+   } jm_query;
+#endif
    struct panvk_graphics_sysvals sysvals;
 
    struct {
@@ -236,6 +245,13 @@ struct panvk_cmd_graphics_state {
       uint64_t dev_addr;
       uint64_t size;
       uint8_t index_size;
+#if PAN_ARCH == 9
+      /* What dev_addr points into, for the CPU: the Valhall job manager
+       * backend reads the indices of a primitive restart draw when it counts
+       * the primitives the queries see (PANVK_JM_QUERY_DRAW). */
+      struct panvk_buffer *buffer;
+      uint64_t offset;
+#endif
    } ib;
 
    struct {
