@@ -54,6 +54,11 @@
 struct panvk_lower_sysvals_context {
    struct panvk_shader_variant *shader;
    const struct vk_graphics_pipeline_state *state;
+
+   /* The vertex shader is compiled without IDVS and launched as a compute job
+    * (the XFB variant on Valhall + Job Manager): its raw vertex ID is the
+    * zero-based thread index, not the ID the IDVS hardware would hand out. */
+   bool no_idvs;
 };
 
 static bool
@@ -130,21 +135,25 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
 #if PAN_ARCH == 9
    case nir_intrinsic_load_raw_vertex_offset:
       /* Valhall + JM has no raw_vertex_offset sysval (it is only filled in by
-       * the Bifrost vertex job).  The only v9 shader that still contains this
-       * intrinsic when it gets here is the transform feedback variant of the
-       * vertex shader (PANVK_VS_VARIANT_XFB, compiled without IDVS and
-       * launched as a COMPUTE job by launch_xfb_v9()): without a handler the
-       * compiler printed "Unhandled intrinsic load_raw_vertex_offset" and then
-       * crashed (vkCreateGraphicsPipelines() in the xfb and large_draw
-       * PanProbe tests).
+       * the Bifrost vertex job), so there are two cases:
        *
-       * That job starts at its first vertex through the compute job's
-       * attribute_offset (see jm_emit_vertex_compute_job()), which the
-       * hardware adds on its own when it fetches attributes, so the raw
-       * vertex ID the shader sees is the zero-based thread index and nothing
-       * has to be subtracted from it.  If a capture with firstVertex != 0 ever
-       * lands at the wrong offset, return vs.first_vertex here instead. */
-      val = nir_imm_zero(b, 1, bit_size);
+       * - The IDVS hardware variant: the vertex ID the hardware hands out is
+       *   already the absolute one (first vertex / base vertex included), so
+       *   there is nothing to add.
+       *
+       * - The compute variants (transform feedback, and everything else that
+       *   runs a vertex shader as a COMPUTE job: see launch_xfb_v9()): the job
+       *   starts at its first vertex through the compute job's
+       *   attribute_offset (jm_emit_vertex_compute_job()), which the hardware
+       *   adds on its own when it fetches attributes, but the raw vertex ID
+       *   the shader sees is the zero-based thread index. gl_VertexIndex is
+       *   that plus the first vertex (vertexOffset for an indexed draw), which
+       *   is what vs.first_vertex holds. Without it a capture with
+       *   firstVertex != 0 saw 0, 1, 2... instead of firstVertex, ... */
+      if (ctx->no_idvs)
+         val = load_sysval(b, graphics, bit_size, vs.first_vertex);
+      else
+         val = nir_imm_zero(b, 1, bit_size);
       break;
 #endif
 
@@ -231,6 +240,16 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+struct panvk_lower_vs_input_context {
+   /* The vertex shader is compiled without IDVS. */
+   bool no_idvs;
+
+   /* When not NULL, the vertex index the attributes are fetched with, in
+    * place of the one the hardware provides (the FX variant fetches its own
+    * indices, see panvk_lower_vs_fx()). */
+   nir_def *vertex_index;
+};
+
 static bool
 panvk_lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin,
                            void *data)
@@ -238,13 +257,19 @@ panvk_lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin,
    if (intrin->intrinsic != nir_intrinsic_load_input)
       return false;
 
-   const bool no_idvs = *(const bool *)data;
+   const struct panvk_lower_vs_input_context *ctx = data;
    b->cursor = nir_before_instr(&intrin->instr);
+
+   nir_def *vertex_id;
+   if (ctx->vertex_index)
+      vertex_id = ctx->vertex_index;
+   else if (PAN_ARCH < 9 || ctx->no_idvs)
+      vertex_id = nir_load_raw_vertex_id(b);
+   else
+      vertex_id = nir_load_vertex_id(b);
+
    nir_def *ld_attr = nir_load_attribute_pan(
-      b, intrin->def.num_components, intrin->def.bit_size,
-      PAN_ARCH < 9 || no_idvs ?
-         nir_load_raw_vertex_id(b) :
-         nir_load_vertex_id(b),
+      b, intrin->def.num_components, intrin->def.bit_size, vertex_id,
       nir_load_instance_id(b),
       nir_get_io_offset_src(intrin)->ssa,
       .base = nir_intrinsic_base(intrin),
@@ -254,6 +279,197 @@ panvk_lower_load_vs_input(nir_builder *b, nir_intrinsic_instr *intrin,
 
    return true;
 }
+
+#if PAN_ARCH == 9
+/* vertexPipelineStoresAndAtomics, on Valhall + Job Manager.
+ *
+ * IDVS runs a vertex shader in two pieces (position, then the varyings of
+ * the primitives that survive culling), on the vertices it picks, and may
+ * speculatively run lanes on vertices an index buffer does not reference. A
+ * store or an atomic in the shader would therefore happen an unspecified
+ * number of times, and sometimes on garbage vertices; that is why the
+ * feature is off on older GPUs and on v10-v12.
+ *
+ * This is the replacement for the compiler's IDVS atomics workaround
+ * (bifrost_nir_lower_vs_atomics(), the v13 way): a vertex shader that does
+ * stores or atomics is compiled one more time, as the FX variant. That
+ * variant is a copy of the shader with all of its outputs removed, which
+ * runs as a compute job before the draw (launch_fx_v9()), one thread for
+ * every vertex (every entry of the index buffer for an indexed draw) and
+ * every instance. The stores and atomics are taken out of the variants that
+ * the draw itself uses.
+ */
+
+static bool
+panvk_vs_scan_memory_writes(nir_builder *b, nir_intrinsic_instr *intr,
+                            void *data)
+{
+   if (nir_intrinsic_writes_external_memory(intr))
+      *(bool *)data = true;
+
+   return false;
+}
+
+/* Whether the shader stores to, or does atomics on, a buffer or an image.
+ * nir_shader_info::writes_memory can't tell: it is also set for a shader that
+ * only captures transform feedback. */
+static bool
+panvk_vs_writes_memory(nir_shader *nir)
+{
+   bool writes = false;
+
+   nir_shader_intrinsics_pass(nir, panvk_vs_scan_memory_writes,
+                              nir_metadata_all, &writes);
+   return writes;
+}
+
+static bool
+panvk_vs_strip_memory_write(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (!nir_intrinsic_writes_external_memory(intr))
+      return false;
+
+   if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
+      /* The result of an atomic is only known to the thread that runs it, in
+       * the FX variant. Whatever depends on it here sees zero. */
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def,
+                      nir_imm_zero(b, intr->def.num_components,
+                                   intr->def.bit_size));
+   } else {
+      nir_instr_remove(&intr->instr);
+   }
+
+   return true;
+}
+
+/* Remove every store and atomic from a vertex shader, for the variants whose
+ * side effects are taken care of by the FX variant. Runs after the
+ * descriptors are lowered, so all variants agree on the resources the shader
+ * uses. */
+static void
+panvk_vs_strip_memory_writes(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_vs_strip_memory_write,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+/* The index of the vertex that thread X of the FX job is for, at the start of
+ * the shader. For an indexed draw it is the index the thread reads from the
+ * index buffer, and a restart index ends the thread. Otherwise, it is the
+ * (zero-based) thread index itself. In both cases, the hardware adds the
+ * draw's vertex offset to this index when it fetches the attributes, and the
+ * shader sees it added to gl_VertexIndex through the first_vertex sysval. */
+static nir_def *
+panvk_fx_build_vertex_index(nir_builder *b)
+{
+   nir_def *thread = nir_load_raw_vertex_id(b);
+   nir_def *index_addr = load_sysval(b, graphics, 64, fx.index_addr);
+   nir_def *fetched;
+
+   nir_push_if(b, nir_ine_imm(b, index_addr, 0));
+   {
+      nir_def *shift = load_sysval(b, graphics, 32, fx.index_shift);
+      nir_def *addr =
+         nir_iadd(b, index_addr, nir_ishl(b, nir_u2u64(b, thread), shift));
+
+      /* Only the size of index the draw has is ever read. */
+      nir_def *index_small;
+
+      nir_push_if(b, nir_ieq_imm(b, shift, 2));
+      nir_def *index32 = nir_load_global(b, 1, 32, addr, .align_mul = 4);
+      nir_push_else(b, NULL);
+      {
+         nir_push_if(b, nir_ieq_imm(b, shift, 1));
+         nir_def *index16 =
+            nir_u2u32(b, nir_load_global(b, 1, 16, addr, .align_mul = 2));
+         nir_push_else(b, NULL);
+         nir_def *index8 =
+            nir_u2u32(b, nir_load_global(b, 1, 8, addr, .align_mul = 1));
+         nir_pop_if(b, NULL);
+         index_small = nir_if_phi(b, index16, index8);
+      }
+      nir_pop_if(b, NULL);
+      fetched = nir_if_phi(b, index32, index_small);
+
+      /* The restart index is not a vertex: no invocation for it. */
+      nir_def *restart_enable = load_sysval(b, graphics, 32, fx.restart_enable);
+      nir_def *restart_index = load_sysval(b, graphics, 32, fx.restart_index);
+      nir_def *restart = nir_iand(b, nir_ine_imm(b, restart_enable, 0),
+                                  nir_ieq(b, fetched, restart_index));
+
+      nir_push_if(b, restart);
+      nir_jump(b, nir_jump_return);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   return nir_if_phi(b, fetched, thread);
+}
+
+static bool
+panvk_fx_lower_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *vertex_index = data;
+
+   switch (intr->intrinsic) {
+   /* The FX variant has no outputs. */
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_view_output:
+      nir_instr_remove(&intr->instr);
+      return true;
+
+   /* gl_VertexIndex is the index plus the draw's first vertex (its
+    * vertexOffset, for an indexed draw). The vertex index here is the
+    * zero-based thread index, as with the other compute variants. */
+   case nir_intrinsic_load_vertex_id:
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def,
+                      nir_iadd(b, vertex_index, nir_load_first_vertex(b)));
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+/* Turns a copy of a vertex shader that does stores and atomics into its FX
+ * variant. Runs after the shader's I/O is lowered. */
+static void
+panvk_lower_vs_fx(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+
+   nir_def *vertex_index = panvk_fx_build_vertex_index(&b);
+
+   nir_progress(true, impl, nir_metadata_none);
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_fx_lower_instr,
+            nir_metadata_none, vertex_index);
+
+   /* Attributes are fetched with the vertex index above. */
+   const struct panvk_lower_vs_input_context input_ctx = {
+      .no_idvs = true,
+      .vertex_index = vertex_index,
+   };
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_lower_load_vs_input,
+            nir_metadata_none, (void *)&input_ctx);
+
+   /* The restart check ends the shader early. */
+   NIR_PASS(_, nir, nir_lower_returns);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   /* No outputs left, but the shader still has its side effects: refresh the
+    * shader info so the back-end does not treat the variant as an empty
+    * vertex shader. */
+   nir_shader_gather_info(nir, impl);
+}
+#endif
 
 #if PAN_ARCH < 9
 static bool
@@ -1523,9 +1739,15 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    /* We're going to modify this so make our own copy to be nicer to callers */
    struct pan_compile_inputs input = *compile_input;
 
-   if (nir->info.stage == MESA_SHADER_VERTEX)
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      /* (The FX variant has done this already, with its own vertex index.) */
+      const struct panvk_lower_vs_input_context vs_input_ctx = {
+         .no_idvs = input.no_idvs,
+      };
+
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_lower_load_vs_input,
-               nir_metadata_control_flow, &input.no_idvs);
+               nir_metadata_control_flow, (void *)&vs_input_ctx);
+   }
 
    pan_postprocess_nir(nir, &input, &shader->info);
 
@@ -1538,6 +1760,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    struct panvk_lower_sysvals_context lower_sysvals_ctx = {
       .shader = shader,
       .state = state,
+      .no_idvs = input.no_idvs,
    };
 
    NIR_PASS(_, nir, nir_shader_instructions_pass, panvk_lower_sysvals,
@@ -1935,7 +2158,16 @@ panvk_compile_shader(struct panvk_device *dev,
 
    switch (info->stage) {
    case MESA_SHADER_VERTEX: {
+      /* A vertex shader with stores or atomics gets the FX variant on
+       * Valhall + Job Manager (vertexPipelineStoresAndAtomics), and loses
+       * them in all the others. */
+      bool has_fx = false;
+#if PAN_ARCH == 9
+      has_fx = panvk_vs_writes_memory(info->nir);
+#endif
+
       const enum panvk_vs_variant compile_order[] = {
+         PANVK_VS_VARIANT_FX,
          PANVK_VS_VARIANT_XFB,
          PANVK_VS_VARIANT_HW,
       };
@@ -1943,6 +2175,9 @@ panvk_compile_shader(struct panvk_device *dev,
       for (unsigned pass = 0; pass < ARRAY_SIZE(compile_order); pass++) {
          const enum panvk_vs_variant v = compile_order[pass];
          struct panvk_shader_variant *variant = &shader->variants[v];
+
+         if (v == PANVK_VS_VARIANT_FX && !has_fx)
+            continue;
 
          /* The XFB variant is also built on Valhall + Job Manager, where it
           * runs as a compute job (launch_xfb_v9()). */
@@ -1960,12 +2195,18 @@ panvk_compile_shader(struct panvk_device *dev,
                variant->xfb_stride[i] = nir->xfb_info->buffers[i].stride;
             inputs.no_idvs = true;
          } else {
-            inputs.no_idvs = false;
+            inputs.no_idvs = v == PANVK_VS_VARIANT_FX;
          }
 
          panvk_lower_nir(dev, nir, info->set_layout_count,
                          info->set_layouts, info->robustness,
                          state, &shader->desc_info, false);
+
+#if PAN_ARCH == 9
+         /* The side effects are the FX variant's. */
+         if (has_fx && v != PANVK_VS_VARIANT_FX)
+            panvk_vs_strip_memory_writes(nir);
+#endif
 
 #if PAN_ARCH >= 10 && PAN_ARCH < 14
          if (inputs.view_mask) {
@@ -2028,6 +2269,11 @@ panvk_compile_shader(struct panvk_device *dev,
              */
             nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
          }
+
+#if PAN_ARCH == 9
+         if (v == PANVK_VS_VARIANT_FX)
+            panvk_lower_vs_fx(nir);
+#endif
 
          /* This somehow folds the location for multi-slot nir_load/nir_store */
          NIR_PASS(_, nir, nir_opt_constant_folding);

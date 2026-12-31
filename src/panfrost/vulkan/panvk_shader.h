@@ -167,6 +167,23 @@ struct panvk_graphics_sysvals {
       uint32_t _pad;
    } xfb;
 
+   /* Valhall + JM, PANVK_VS_VARIANT_FX: the vertex shader that runs as a
+    * compute job (one thread per index entry or vertex, and per instance) to
+    * perform its stores and atomics. Such a thread has no index buffer
+    * fetcher in front of it, so it reads its own index. */
+   struct {
+      /* First index to read (index buffer address + firstIndex * size), or 0
+       * for a draw that has no index buffer. */
+      aligned_u64 index_addr;
+      /* log2 of the size of an index: 0 (uint8), 1 (uint16) or 2 (uint32). */
+      uint32_t index_shift;
+      /* The index that restarts a strip (0xff, 0xffff or 0xffffffff) and
+       * whether primitive restart is on. */
+      uint32_t restart_index;
+      uint32_t restart_enable;
+      uint32_t _pad;
+   } fx;
+
    struct {
       aligned_u64 blend_descs[MAX_RTS];
    } fs;
@@ -450,6 +467,16 @@ enum panvk_vs_variant {
    /* Vertex shader dispatched as compute for transform feedback. */
    PANVK_VS_VARIANT_XFB,
 
+   /* Vertex shader dispatched as compute for the side effects of its stores,
+    * atomics and image stores (vertexPipelineStoresAndAtomics on Valhall +
+    * Job Manager). The hardware and XFB variants of such a shader have those
+    * removed: IDVS runs a vertex shader in two pieces, on whatever vertices
+    * it likes, so the number of times a store happens is not under control
+    * there. This variant runs the whole shader exactly once per vertex (once
+    * per entry of the index buffer for an indexed draw) and per instance, and
+    * has no outputs. See launch_fx_v9(). */
+   PANVK_VS_VARIANT_FX,
+
    PANVK_VS_VARIANTS,
 };
 
@@ -473,6 +500,7 @@ panvk_shader_num_variants(mesa_shader_stage stage)
 static const char *panvk_vs_shader_variant_name[] = {
    [PANVK_VS_VARIANT_HW] = NULL,
    [PANVK_VS_VARIANT_XFB] = "xfb",
+   [PANVK_VS_VARIANT_FX] = "fx",
 };
 
 static const char *
@@ -518,6 +546,15 @@ panvk_shader_xfb_variant(const struct panvk_shader *shader)
       return NULL;
 
    return &shader->variants[PANVK_VS_VARIANT_XFB];
+}
+
+static inline const struct panvk_shader_variant *
+panvk_shader_fx_variant(const struct panvk_shader *shader)
+{
+   if (!shader)
+      return NULL;
+
+   return &shader->variants[PANVK_VS_VARIANT_FX];
 }
 
 static inline uint64_t
