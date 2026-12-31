@@ -1087,7 +1087,7 @@ panvk_kbase_post_atom(struct panvk_gpu_queue *queue,
 static bool
 panvk_kbase_wait_pending(struct panvk_gpu_queue *queue,
                          struct panvk_kbase_pending *pend, unsigned count,
-                         int64_t timeout_ns)
+                         int64_t timeout_ns, bool quiet)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    int fd = dev->kmod.dev->fd;
@@ -1108,7 +1108,7 @@ panvk_kbase_wait_pending(struct panvk_gpu_queue *queue,
       int64_t remaining_ns = deadline_ns - os_time_get_nano();
       if (remaining_ns <= 0) {
          for (unsigned i = 0; i < count; i++) {
-            if (pend[i].done)
+            if (pend[i].done || quiet)
                continue;
             mesa_loge("panvk: timed out waiting for kbase JM atom %u (job "
                       "chain 0x%" PRIx64 ") to complete -- device is either "
@@ -1160,10 +1160,13 @@ panvk_kbase_wait_pending(struct panvk_gpu_queue *queue,
 
       if (!pend[i].ok) {
          all_ok = false;
-         mesa_loge("panvk: kbase JM atom %u (job chain 0x%" PRIx64
-                   ") reported failure (event_code 0x%x: %s)",
-                   pend[i].atom_number, pend[i].jc, evt.event_code,
-                   panvk_kbase_exception_name(evt.event_code));
+
+         /* A start-up probe failing is an answer, not an error. */
+         if (!quiet)
+            mesa_loge("panvk: kbase JM atom %u (job chain 0x%" PRIx64
+                      ") reported failure (event_code 0x%x: %s)",
+                      pend[i].atom_number, pend[i].jc, evt.event_code,
+                      panvk_kbase_exception_name(evt.event_code));
 
          /* The kernel completes everything that depends on a failed atom
           * with the same failure, so the other event(s) are on their way;
@@ -1194,7 +1197,7 @@ panvk_queue_jm_submit_pair(struct panvk_gpu_queue *queue,
                            uint32_t extra_core_req_a, int jobslot_a,
                            uint64_t jc_a, enum panvk_kbase_atom_kind kind_b,
                            uint32_t extra_core_req_b, int jobslot_b,
-                           uint64_t jc_b, int64_t timeout_ns,
+                           uint64_t jc_b, int64_t timeout_ns, bool quiet,
                            struct panvk_kbase_pair_result *res)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
@@ -1212,13 +1215,15 @@ panvk_queue_jm_submit_pair(struct panvk_gpu_queue *queue,
    if (!panvk_kbase_post_atom(queue, layout, kind_b, extra_core_req_b,
                               jobslot_b, jc_b, pend[0].atom_number, &pend[1])) {
       /* A is already queued: reap it so its event doesn't linger on the fd. */
-      res->a_ok = panvk_kbase_wait_pending(queue, &pend[0], 1, timeout_ns);
+      res->a_ok =
+         panvk_kbase_wait_pending(queue, &pend[0], 1, timeout_ns, quiet);
       return false;
    }
 
    res->b_posted = true;
 
-   const bool ok = panvk_kbase_wait_pending(queue, pend, 2, timeout_ns);
+   const bool ok =
+      panvk_kbase_wait_pending(queue, pend, 2, timeout_ns, quiet);
    res->a_ok = pend[0].ok;
    res->b_ok = pend[1].ok;
    return ok;
@@ -1444,12 +1449,18 @@ panvk_kbase_policy_probe(struct panvk_gpu_queue *queue,
       return false;
    }
 
+   /* Two standalone chains of one NULL job each. Every chain the driver ever
+    * submits starts at job index 1 (pan_jc_add_job() counts up from there), so
+    * both of these do too: an index of 2 on the first job of a chain is not a
+    * shape the job manager is known to take, and the first version of this
+    * probe, which used one, got a DATA_INVALID_FAULT on its second atom at
+    * every start-up. */
    uint8_t *host = bo->addr.host;
    memset(host, 0, 128);
    for (unsigned i = 0; i < 2; i++) {
       pan_cast_and_pack(host + 64 * i, JOB_HEADER, header) {
          header.type = MALI_JOB_TYPE_NULL;
-         header.index = 1 + i;
+         header.index = 1;
       }
    }
 
@@ -1470,7 +1481,7 @@ panvk_kbase_policy_probe(struct panvk_gpu_queue *queue,
    } else {
       struct panvk_kbase_pair_result r;
       ok = panvk_queue_jm_submit_pair(queue, layout, kind_a, 0, slot_a, jc_a,
-                                      kind_b, 0, slot_b, jc_b, timeout_ns,
+                                      kind_b, 0, slot_b, jc_b, timeout_ns, true,
                                       &r) &&
            panvk_kbase_wait_chain_done(dev, &inval, jc_a, 200, &bad_jc,
                                        &bad_status) &&
@@ -1584,21 +1595,24 @@ panvk_kbase_policy_resolve(struct panvk_gpu_queue *queue)
       }
    }
 
-   /* VT -> FS dependency. The probe is two vertex/tiler-kind NULL atoms: the
-    * dependency semantics are what is new, a fragment atom on its own slot
-    * is the same atom it has always been. */
+   /* VT -> FS dependency. The probe has the exact shape of a batch: a
+    * vertex/tiler atom on its slot, then a fragment atom on the fragment slot
+    * with a DATA dependency on it, each a NULL job. (An earlier probe put both
+    * atoms on the vertex/tiler slot, a shape no batch ever has, and answered
+    * "no" because of it.) Failing is not an error: the batch then goes out one
+    * atom at a time, which is what it always did. Only a user who forced the
+    * feature on with PANVK_KBASE_PIPELINE=1 is told that it didn't take. */
    const char *pipe_env = os_get_option("PANVK_KBASE_PIPELINE");
    if (!(pipe_env && pipe_env[0] == '0') && !verbose) {
-      const int slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_VERTEX_TILER];
-
       queue->jm_policy.pipeline = panvk_kbase_policy_probe(
-         queue, layout, PANVK_KBASE_ATOM_VERTEX_TILER, slot, true,
-         PANVK_KBASE_ATOM_VERTEX_TILER, slot);
+         queue, layout, PANVK_KBASE_ATOM_VERTEX_TILER,
+         queue->jm_policy.slot[PANVK_KBASE_ATOM_VERTEX_TILER], true,
+         PANVK_KBASE_ATOM_FRAGMENT,
+         queue->jm_policy.slot[PANVK_KBASE_ATOM_FRAGMENT]);
 
-      if (!queue->jm_policy.pipeline)
-         mesa_logw("panvk: kbase: a dependent atom pair was not executed; "
-                   "vertex/tiler and fragment atoms are submitted one at a "
-                   "time (PANVK_KBASE_PIPELINE=0 silences this)");
+      if (!queue->jm_policy.pipeline && pipe_env && pipe_env[0] == '1')
+         mesa_logw("panvk: kbase: a dependent vertex/tiler -> fragment atom "
+                   "pair was not executed; atoms are submitted one at a time");
    }
 
    const int vt_slot = queue->jm_policy.slot[PANVK_KBASE_ATOM_VERTEX_TILER];
@@ -2492,7 +2506,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          queue, panvk_kbase_atom_layout_get(queue), vtc_kind,
          vtc_extra_core_req, vtc_slot, batch->vtc_jc.first_job,
          PANVK_KBASE_ATOM_FRAGMENT, 0, frag_slot, batch->frag_jc.first_job, 0,
-         &pair);
+         false, &pair);
 
       if (!pair.b_posted && pair.a_ok) {
          mesa_logw("panvk: kbase refused a dependent fragment atom; "

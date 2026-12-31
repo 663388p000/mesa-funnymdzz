@@ -3245,6 +3245,107 @@ panvk_per_arch(jm_apply_poly_draw)(struct panvk_jm_indirect_fixup *f,
    return true;
 }
 
+static void
+v9_fx_unsupported(const char *what)
+{
+   static bool warned;
+
+   if (warned)
+      return;
+
+   warned = true;
+   mesa_logw("panvk: the stores and atomics of a vertex shader are not run "
+             "for %s",
+             what);
+}
+
+/* vertexPipelineStoresAndAtomics.
+ *
+ * A vertex shader that does stores or atomics has one more variant,
+ * PANVK_VS_VARIANT_FX, and loses them in the variants the draw itself runs
+ * (the reason is in panvk_vX_shader.c, above panvk_lower_vs_fx()). The FX
+ * variant runs as a compute job in front of the draw, like the XFB variant,
+ * with one thread for every vertex of the draw and every instance.
+ *
+ * An indexed draw has a thread for every entry of its index buffer, which
+ * reads the index itself: a vertex that is not in the index buffer has no
+ * thread, one that is in it twice has two (the number of invocations of a
+ * vertex shader with side effects is up to the implementation), and the
+ * restart index has none.
+ *
+ * It runs whatever the rasterizer discard state is, for every view of a
+ * multiview draw, and conditional rendering turns it into a NULL job like it
+ * does for the draw. Indirect draws don't run it: their counts are only known
+ * when the batch is submitted. */
+static VkResult
+launch_fx_v9(struct panvk_cmd_buffer *cmdbuf,
+             const struct panvk_draw_data *draw)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+
+   const struct panvk_shader_variant *fx =
+      panvk_shader_fx_variant(gfx->vs.shader);
+
+   if (!fx || !panvk_priv_mem_check_alloc(fx->code_mem) ||
+       !panvk_priv_mem_check_alloc(fx->spds.pos_triangles))
+      return VK_SUCCESS;
+
+   if (draw->info.indirect.buffer) {
+      v9_fx_unsupported("indirect draws");
+      return VK_SUCCESS;
+   }
+
+   /* The draw as recorded: a wireframe draw is drawn with other indices, but
+    * it is the vertices of the original that run the shader. */
+   const struct panvk_draw_info *info =
+      draw->query_info ? draw->query_info : &draw->info;
+
+   const uint32_t index_size = info->index.index_size;
+
+   if (index_size && info->index.buffer_dev_addr) {
+      gfx->sysvals.fx.index_addr =
+         info->index.buffer_dev_addr + (uint64_t)info->index.offset * index_size;
+      gfx->sysvals.fx.index_shift = util_logbase2(index_size);
+      gfx->sysvals.fx.restart_enable = info->index.restart_enable;
+      gfx->sysvals.fx.restart_index =
+         index_size == 4 ? UINT32_MAX : (1u << (index_size * 8)) - 1;
+   } else {
+      gfx->sysvals.fx.index_addr = 0;
+      gfx->sysvals.fx.index_shift = 0;
+      gfx->sysvals.fx.restart_enable = 0;
+      gfx->sysvals.fx.restart_index = 0;
+   }
+
+   struct pan_ptr fx_push_uniforms;
+   VkResult result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+      cmdbuf, fx, &fx_push_uniforms, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   batch->tlsinfo.tls.size = MAX2(batch->tlsinfo.tls.size, fx->info.tls_size);
+
+   /* The resource table was built for the hardware variant of the same vertex
+    * shader: all variants share the descriptor layout. The attributes are
+    * fetched at the index the shader reads, plus the draw's vertex offset
+    * (first vertex). */
+   const struct pan_compute_dim dim = {
+      .x = info->vertex.count,
+      .y = info->instance.count,
+      .z = 1,
+   };
+   void *job;
+   result = panvk_per_arch(jm_emit_vertex_compute_job)(
+      cmdbuf, panvk_priv_mem_dev_addr(fx->spds.pos_triangles), &dim,
+      (uint32_t)info->vertex.base, gfx->vs.desc.res_table,
+      fx_push_uniforms.gpu, fx->fau.total_count, draw->tls, &job);
+   if (result != VK_SUCCESS)
+      return result;
+
+   panvk_per_arch(jm_cond_render_track_job)(cmdbuf, job, MALI_JOB_TYPE_COMPUTE);
+   return VK_SUCCESS;
+}
+
 /* Transform feedback. The XFB variant of the vertex shader (see
  * PANVK_VS_VARIANT_XFB) writes the captured outputs to global memory instead of
  * the varying buffers. Like on CSF (csf/panvk_vX_cmd_draw.c) it runs as a
@@ -3422,7 +3523,8 @@ panvk_cmd_draw_v9(struct panvk_cmd_buffer *cmdbuf,
    /* Job-index guard, same as the Bifrost path minus the copy-descriptor pilot
     * job. Done once per draw (and not per view) so that every view of a draw,
     * and its transform feedback job, land in the same batch: a draw needs up
-    * to one job per view plus one for transform feedback. */
+    * to two jobs per view (the draw, and the stores and atomics of its vertex
+    * shader) plus one for transform feedback. */
    {
       struct panvk_batch *cur = cmdbuf->cur_batch;
 
@@ -3453,6 +3555,11 @@ panvk_cmd_draw_v9(struct panvk_cmd_buffer *cmdbuf,
        * job-index guard above can have switched to a new batch, and linking
        * the job into a stale, already-closed batch would silently drop it. */
       struct panvk_batch *batch = cmdbuf->cur_batch;
+
+      /* The stores and atomics of the vertex shader run for every view (the
+       * shader sees the view in gl_ViewIndex), in front of the draw. */
+      if (launch_fx_v9(cmdbuf, draw) != VK_SUCCESS)
+         return;
 
       /* The vertex shader outputs are captured once, whatever the number of
        * views. */
